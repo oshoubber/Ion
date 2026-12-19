@@ -38,4 +38,4 @@ The native Rust and GPUI interface samples sensors once a second, animates betwe
 
 Use stable Rust for Windows x64 MSVC, Visual Studio C++ Build Tools and a Windows SDK with FXC and RC. Run `cargo test --release --locked` and `cargo build --release --locked`. The executable is in `target\release`. Add `--features rehearsal` to compile out hardware setters.
 
-Built with [GPUI](https://github.com/zed-industries/zed), [DM Sans](assets/dm-sans-LICENSE.txt) and a shader adapted from [React Bits Lightfall](React-Bits-LICENSE.txt). The Windows platform and renderer patches are included under [platform](platform) and [renderer](renderer).
+Built with [GPUI](https://github.com/zed-industries/zed), [IBM Plex Sans](assets/ibm-plex-sans-LICENSE.txt), [Lucide icons](assets/icons/LICENSE) and a shader adapted from [React Bits Lightfall](React-Bits-LICENSE.txt). The Windows platform and renderer patches are included under [platform](platform) and [renderer](renderer).

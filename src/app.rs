@@ -76,6 +76,7 @@ enum Feed {
     Sample(Sample, bool),
 }
 pub struct Anim {
+    pub selected: f32,
     pub hot: f32,
     pub down: f32,
 }
@@ -156,7 +157,7 @@ pub struct App {
     pub dry: bool,
     pub last: Instant,
     pub hover_time: Instant,
-    pub fade: f32,
+    pub selections: [crate::ui::Selection; 5],
     pub travel: f32,
     pub reduced: bool,
     pub rendering: bool,
@@ -293,7 +294,7 @@ impl App {
             dry: storage::rehearsal(),
             last: t,
             hover_time: t,
-            fade: 0.,
+            selections: Default::default(),
             travel: 0.,
             reduced: !motion.as_bool(),
             rendering: true,
@@ -440,7 +441,7 @@ impl App {
                 self.prior = self.page
             }
             self.page = n;
-            self.fade = 1.;
+
             self.focus = Id::None;
             self.hot = Id::None;
             self.tool = false;
@@ -803,7 +804,6 @@ impl App {
             Nav(i) => self.goto(i),
             Metric(i) => {
                 self.metric = i;
-                self.fade = 0.4;
             }
             Toggle(i) => {
                 if let Err(e) = self.prefs.flip(i) {
@@ -813,17 +813,14 @@ impl App {
             Tab(i) => {
                 self.tab = i;
                 self.zoom = 1.;
-                self.fade = 0.6
             }
             Expand => {
                 self.expanded = !self.expanded;
-                self.fade = 0.6
             }
             Undo => self.history(true),
             Redo => self.history(false),
             Limits(v) => {
                 self.limits = v;
-                self.fade = 0.25;
             }
             Lock => match storage::lock(!self.locked) {
                 Result::Ok(()) => {

@@ -17,7 +17,6 @@ use app::{App, Id};
 use gpui::{self as g, CursorStyle, MouseButton, canvas, div, prelude::*, px, size};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
-    borrow::Cow,
     cell::RefCell,
     sync::Arc,
     time::{Duration, Instant},
@@ -259,20 +258,13 @@ fn main() {
     );
     gpui_platform::application().run(|cx| {
         cx.text_system()
-            .add_fonts(vec![
-                Cow::Borrowed(include_bytes!("../assets/sans.ttf").as_slice()),
-                Cow::Borrowed(include_bytes!(concat!(env!("OUT_DIR"), "/display.ttf")).as_slice()),
-            ])
-            .expect("DM Sans");
-        let names = cx.text_system().all_font_names();
-        let find = |s: &str| {
-            names
-                .iter()
-                .find(|n| n.as_str() == s || n.starts_with(&format!("{s} ")))
-                .cloned()
-                .unwrap_or_else(|| s.into())
-        };
-        paint::set_fonts(find("DM Sans 9pt"), find("Ion Display"));
+            .add_fonts(
+                paint::FONTS
+                    .into_iter()
+                    .map(std::borrow::Cow::Borrowed)
+                    .collect(),
+            )
+            .expect("embedded IBM Plex Sans faces");
         cx.on_window_closed(|cx, _| {
             floating::close();
             cx.quit();

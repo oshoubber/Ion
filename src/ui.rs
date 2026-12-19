@@ -9,6 +9,50 @@ const QUIET: u8 = 0;
 const PILL: u8 = 1;
 const PRIMARY: u8 = 2;
 const SELECT: u8 = 3;
+const SEGMENT: u8 = 4;
+// Only the selection moves. Content, hit targets and text stay at their final positions.
+#[derive(Default, Clone, Copy)]
+pub struct Selection {
+    rail: R,
+    from: R,
+    to: R,
+    current: R,
+    started: Option<Instant>,
+}
+impl Selection {
+    fn position(&mut self, rail: R, target: R, now: Instant, motion: bool) -> R {
+        const DURATION: f32 = 0.18;
+        if self.rail != rail || !motion {
+            self.rail = rail;
+            self.current = target;
+            self.to = target;
+            self.started = None;
+            return target;
+        }
+        if self.to != target {
+            self.from = self.current;
+            self.to = target;
+            self.started = Some(now);
+        }
+        let Some(start) = self.started else {
+            return target;
+        };
+        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+        self.current = if elapsed >= DURATION {
+            self.started = None;
+            target
+        } else {
+            let t = 1. - (1. - elapsed / DURATION).powi(3);
+            r(
+                self.from.x + (target.x - self.from.x) * t,
+                target.y,
+                self.from.w + (target.w - self.from.w) * t,
+                target.h,
+            )
+        };
+        self.current
+    }
+}
 fn near(v: &mut f32, on: bool, dt: f32, rise: f32, fall: f32) -> bool {
     let end = if on { 1. } else { 0. };
     if on {
@@ -31,6 +75,7 @@ impl App {
     pub fn frame(&mut self, p: &Paint) -> windows::core::Result<()> {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
+
         self.last = now;
         self.width = p.size.0 as f32 / p.dpi;
         self.height = p.size.1 as f32 / p.dpi;
@@ -42,9 +87,10 @@ impl App {
         for (id, a) in &mut self.anim {
             moving |= near(&mut a.hot, *id == self.hot, step, 0.105, 0.19);
             moving |= near(&mut a.down, *id == self.down, step, 0.055, 0.145);
+            if let Id::Metric(i) = *id {
+                moving |= near(&mut a.selected, i == self.metric, step, 0.16, 0.14);
+            }
         }
-        self.fade = (self.fade - step / 0.26).max(0.);
-        moving |= self.fade > 0.;
         self.interactive = moving
             || self.down != Id::None
             || self.panel_out
@@ -96,9 +142,6 @@ impl App {
             self.system(p)
         } else {
             self.settings(p)
-        }
-        if self.fade > 0. {
-            p.fill(r(0., 68., w, h - 68.), 0., 0x0a0a11, 0.7 * eased(self.fade))
         }
         if let Some(modal) = self.modal {
             moving |= near(&mut self.panel_alpha, !self.panel_out, step, 0.175, 0.125);
@@ -164,7 +207,7 @@ impl App {
                 p.edge(b, b.h.min(b.w) * 0.5, ACC, 1.);
             }
         }
-        self.rendering = moving;
+        self.rendering = moving || self.interactive;
         p.end()
     }
     fn target(&mut self, id: Id, b: R, label: &str, enabled: bool) -> (f32, f32) {
@@ -174,12 +217,27 @@ impl App {
             label: label.into(),
             enabled,
         });
-        let a = self.anim.entry(id).or_insert(Anim { hot: 0., down: 0. });
+        let a = self.anim.entry(id).or_insert(Anim {
+            hot: 0.,
+            down: 0.,
+            selected: if id == Id::Metric(self.metric) {
+                1.
+            } else {
+                0.
+            },
+        });
         if enabled {
             (eased(a.hot), eased(a.down))
         } else {
             (0., 0.)
         }
+    }
+    fn selection(&mut self, p: &Paint, index: usize, rail: R, target: R) {
+        let motion = !self.reduced && !self.prefs.0[3];
+        let b = self.selections[index].position(rail, target, self.last, motion);
+        self.interactive |= b != target;
+        p.fill(b, b.h * 0.5, 0x21313e, 1.);
+        p.edge(b, b.h * 0.5, ACC, 0.5);
     }
     fn btn(
         &mut self,
@@ -232,6 +290,10 @@ impl App {
                     ink = 0xe7e8f4
                 }
             }
+            SEGMENT => {
+                ink = ACC;
+                p.fill(b, rad, ACC, k * 0.052 + d * 0.04);
+            }
             SELECT => {
                 p.fill(b, rad, mix(0x21313e, 0x294355, k), 1.);
                 p.edge(b, rad, ACC, 0.36 + 0.34 * k);
@@ -262,36 +324,29 @@ impl App {
             14.
         };
         let is_nav = matches!(id, Id::Nav(_));
-        let text_width = if icon.is_empty() || label.is_empty() {
-            0.
-        } else {
-            p.measure(label, fs)
+        let sz = match id {
+            Id::Cog => 20.,
+            Id::Min | Id::Max | Id::Close => 16.,
+            _ => 18.,
         };
+        let gap = if matches!(id, Id::Tab(_)) { 8. } else { 7. };
+        let shift = if icon.is_empty() { 0. } else { sz + gap };
         if !icon.is_empty() {
-            let sz = match id {
-                Id::Cog => 20.,
-                Id::Min | Id::Max | Id::Close => 16.,
-                _ => 18.,
-            };
             let xx = if label.is_empty() {
                 b.cx()
             } else {
-                b.cx() - (text_width + 7.) * 0.5
+                b.cx() - (p.measure(label, fs) + gap) * 0.5
             };
             p.icon(xx, b.cy(), icon, sz, ink);
         }
         if !label.is_empty() {
-            let txt = if icon.is_empty() {
-                b
-            } else {
-                r(b.x + 25., b.y, b.w - 25., b.h)
-            };
+            let txt = r(b.x + shift, b.y, b.w - shift, b.h);
             p.text(
                 txt,
                 label,
                 fs,
                 true,
-                if is_nav && style == SELECT { INK } else { ink },
+                if is_nav && style == SEGMENT { INK } else { ink },
                 1,
             );
         }
@@ -303,22 +358,26 @@ impl App {
         let rail = r((w - 488.) / 2., 11., 488., 46.);
         p.fill(rail, 23., 0x11131c, 1.);
         p.edge(rail, 23., 0x323444, 1.);
-        for (i, (n, s, g)) in [
+        let pages = [
             (4, "Overview", "grid"),
             (0, "Tuning", "sliders"),
             (1, "Monitor", "pulse"),
             (2, "System", "monitor"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        let tab = |i: usize| r(rail.x + 4. + i as f32 * 120., 15., 120., 38.);
+        if let Some(i) = pages.iter().position(|v| v.0 == self.page) {
+            self.selection(p, 0, rail, tab(i));
+        } else {
+            self.selections[0] = Selection::default();
+        }
+        for (i, (n, s, g)) in pages.into_iter().enumerate() {
             self.btn(
                 p,
-                r(rail.x + 4. + i as f32 * 120., 15., 120., 38.),
+                tab(i),
                 Id::Nav(n),
                 s,
                 g,
-                if self.page == n { SELECT } else { QUIET },
+                if self.page == n { SEGMENT } else { QUIET },
                 true,
                 s,
             );
@@ -418,9 +477,9 @@ impl App {
             for (id, icon) in ids.into_iter().rev() {
                 let value =
                     self.sample.val[id].map_or("—".into(), |n| format!("{n} {}", gpu::UNITS[id]));
-                let width = p.measure(&value, 14.) + 4.;
-                p.text(r(edge - width, 78., width, 32.), &value, 14., true, INK, 2);
-                p.icon(edge - width - 13., 94., icon, 17., COLORS[id]);
+                let width = p.text_width(&value, 15., false) + 4.;
+                p.text(r(edge - width, 78., width, 32.), &value, 15., false, INK, 2);
+                p.icon(edge - width - 13., 94., icon, 18., COLORS[id]);
                 edge -= if id == 3 { 106. } else { 133. };
             }
         }
@@ -450,6 +509,17 @@ impl App {
         p.fill(rail, 20., 0x0c0d14, 1.);
         p.edge(rail, 20., 0x313242, 1.);
         if core {
+            self.selection(
+                p,
+                2,
+                rail,
+                r(
+                    x + if self.limits { width * 0.5 } else { 0. },
+                    rail.y + 3.,
+                    width * 0.5,
+                    34.,
+                ),
+            );
             for (i, label) in ["Clocks", "Limits"].into_iter().enumerate() {
                 let selected = self.limits == (i == 1);
                 self.btn(
@@ -458,7 +528,7 @@ impl App {
                     Id::Limits(i == 1),
                     label,
                     "",
-                    if selected { SELECT } else { QUIET },
+                    if selected { SEGMENT } else { QUIET },
                     true,
                     if i == 0 {
                         "Core and memory offsets"
@@ -468,6 +538,12 @@ impl App {
                 );
             }
         } else {
+            self.selection(
+                p,
+                3,
+                rail,
+                r(x + mode as f32 * width / 3., rail.y + 3., width / 3., 34.),
+            );
             for (i, (name, desc)) in [
                 ("Auto", "GPU firmware manages fan speed"),
                 ("Fixed", "Set a speed with a thermal safety floor"),
@@ -482,7 +558,7 @@ impl App {
                     Id::Mode(i),
                     name,
                     "",
-                    if mode == i { SELECT } else { QUIET },
+                    if mode == i { SEGMENT } else { QUIET },
                     active,
                     desc,
                 );
@@ -905,10 +981,19 @@ impl App {
         let right = b.right() - 18.;
         let y = b.y + 31.;
         let active = self.session.is_none();
-        let first = if wide { 174. } else { 134. };
-        let rail = r(x - 3., y - 21., first + 111., 42.);
+        let first = if wide { 186. } else { 120. };
+        let rail = r(x - 3., y - 21., first + 122., 42.);
         p.fill(rail, 21., 0x0c0d14, 1.);
         p.edge(rail, 21., 0x303240, 1.);
+        let tab = |i: usize| {
+            r(
+                if i == 0 { x } else { x + first },
+                y - 18.,
+                if i == 0 { first } else { 116. },
+                36.,
+            )
+        };
+        self.selection(p, 1, rail, tab(self.tab));
         for (i, (s, icon)) in [
             (
                 if wide {
@@ -925,16 +1010,11 @@ impl App {
         {
             self.btn(
                 p,
-                r(
-                    if i == 0 { x } else { x + first },
-                    y - 18.,
-                    if i == 0 { first } else { 105. },
-                    36.,
-                ),
+                tab(i),
                 Id::Tab(i),
                 s,
                 icon,
-                if i == self.tab { SELECT } else { QUIET },
+                if i == self.tab { SEGMENT } else { QUIET },
                 true,
                 s,
             )
@@ -947,6 +1027,12 @@ impl App {
             let step_rail = r(x - 3., y - 18., 134., 36.);
             p.fill(step_rail, 18., 0x0c0d14, 1.);
             p.edge(step_rail, 18., 0x303240, 1.);
+            self.selection(
+                p,
+                4,
+                step_rail,
+                r(if self.step == 1 { x } else { x + 64. }, y - 15., 64., 30.),
+            );
             for (i, value) in [1, 15].into_iter().enumerate() {
                 self.btn(
                     p,
@@ -954,7 +1040,7 @@ impl App {
                     Id::Step(value),
                     &format!("{value} MHz"),
                     "",
-                    if self.step == value { SELECT } else { QUIET },
+                    if self.step == value { SEGMENT } else { QUIET },
                     true,
                     &format!("Drag or nudge by {value} MHz. Type any exact value."),
                 )
@@ -1421,7 +1507,7 @@ impl App {
             } else {
                 "Detach monitor"
             },
-            if floating { "shrink" } else { "expand" },
+            if floating { "dock" } else { "detach" },
             if floating { SELECT } else { PILL },
             true,
             "Open or close the floating monitor",
@@ -1625,7 +1711,7 @@ impl App {
         );
         p.text(
             r(47., 531., w - 44., 26.),
-            "Lightfall by David Haz   ·   DM Sans",
+            "Lightfall by David Haz   ·   Lucide icons",
             14.,
             false,
             DIM,
@@ -2057,7 +2143,7 @@ impl App {
         p.line(x, bottom, right, bottom, INK, 0.12, 1.);
         let cw = (size - 30.) / 7.;
         for (j, (i, icon)) in [
-            (4, "pulse"),
+            (4, "usage"),
             (0, "clock"),
             (1, "memory"),
             (2, "bolt"),
@@ -2072,7 +2158,13 @@ impl App {
             let b = r(bx + 3., bottom + 15., cw - 6., 86.);
             let (k, d) = self.target(Id::Metric(i), b, LABELS[i], true);
             let c = if i == 4 { ACC } else { COLORS[i] };
-            p.fill(b, 15., c, if idx == i { 0.09 } else { 0.05 * k + 0.05 * d });
+            let selected = eased(self.anim[&Id::Metric(i)].selected);
+            p.fill(
+                b,
+                15.,
+                c,
+                0.09 * selected + (1. - selected) * (0.05 * k + 0.05 * d),
+            );
             if j > 0 {
                 p.line(bx, bottom + 31., bx, bottom + 86., INK, 0.09, 1.)
             }
@@ -2086,24 +2178,53 @@ impl App {
             if cw < 133. && i == 3 {
                 name = "Temp"
             }
-            let left = b.cx() - (p.measure(name, 13.5) + 25.) / 2.;
+            let left = b.cx() - (p.text_width(name, 14., false) + 26.) / 2.;
             p.icon(left + 9., b.y + 25., icon, 18., c);
             p.text(
-                r(left + 25., b.y + 11., cw - 24., 28.),
+                r(left + 26., b.y + 11., cw - 26., 28.),
                 name,
-                13.5,
-                true,
-                DIM,
+                14.,
+                false,
+                0xc0c4d5,
                 0,
             );
             let v = self.sample.val[i].map_or("—".into(), |n| n.to_string());
             let u = gpu::UNITS[i];
             let fs = if cw < 133. { 19. } else { 23. };
             let n = p.measure(&v, fs);
-            let m = p.measure(u, 14.);
+            let m = p.text_width(u, 13.5, false);
             let a = b.cx() - (n + 5. + m) / 2.;
             p.text(r(a, b.y + 37., n + 3., 36.), &v, fs, true, INK, 0);
-            p.text(r(a + n + 5., b.y + 44., m + 4., 28.), u, 14., true, DIM, 0)
+            p.text(
+                r(a + n + 5., b.y + 44., m + 4., 28.),
+                u,
+                13.5,
+                false,
+                DIM,
+                0,
+            )
         }
     }
+}
+
+#[test]
+fn pill_retargets_from_screen_position_and_respects_reduced_motion() {
+    use std::time::Duration;
+    let now = Instant::now();
+    let mut pill = Selection::default();
+    let rail = r(0., 0., 320., 42.);
+    let a = r(3., 3., 186., 36.);
+    let b = r(189., 3., 116., 36.);
+    assert_eq!(pill.position(rail, a, now, true), a);
+    assert_eq!(pill.position(rail, b, now, true), a);
+    let mid = now + Duration::from_millis(60);
+    let v = pill.position(rail, b, mid, true);
+    assert!(v.x > a.x && v.x < b.x && v.w < b.w.max(a.w) && v.w > b.w);
+    assert_eq!(pill.position(rail, a, mid, true), v);
+    assert_eq!(
+        pill.position(rail, a, mid + Duration::from_millis(181), true),
+        a
+    );
+    assert_eq!(pill.position(rail, b, mid, false), b);
+    assert_eq!(pill.position(rail.inset(2.), a, mid, true), a);
 }

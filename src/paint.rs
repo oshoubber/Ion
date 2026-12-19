@@ -1,3 +1,8 @@
+pub const FONTS: [&[u8]; 2] = [
+    include_bytes!("../assets/sans.ttf"),
+    include_bytes!("../assets/strong.ttf"),
+];
+
 pub const INK: u32 = 0xf6f6fd;
 pub const DIM: u32 = 0xa4a6b9;
 pub const FAINT: u32 = 0x81849a;
@@ -159,9 +164,9 @@ impl<'a> Paint<'a> {
         }
     }
     fn shape(&self, s: &str, sz: f32, bold: bool, c: u32) -> ui::ShapedLine {
-        let mut font = ui::font(FONTS.get().expect("fonts installed")[usize::from(bold)].clone());
+        let mut font = ui::font("IBM Plex Sans");
         if bold {
-            font.weight = ui::FontWeight::BOLD;
+            font.weight = ui::FontWeight::MEDIUM;
         }
         let text = ui::SharedString::from(s.replace(['\r', '\n'], " "));
         let run = ui::TextRun {
@@ -179,7 +184,10 @@ impl<'a> Paint<'a> {
             .shape_line(text, px(sz), &[run], None)
     }
     pub fn measure(&self, s: &str, sz: f32) -> f32 {
-        self.shape(s, sz, true, INK).width.into()
+        self.text_width(s, sz, true)
+    }
+    pub fn text_width(&self, s: &str, sz: f32, strong: bool) -> f32 {
+        self.shape(s, sz, strong, INK).width.into()
     }
     pub fn text(&self, b: R, s: &str, sz: f32, bold: bool, c: u32, align: i32) {
         if s.is_empty() || b.w <= 0. {
@@ -299,247 +307,61 @@ impl<'a> Paint<'a> {
         self.dot(x, y - 1.5, rad * 0.52, 0xffffff, 0.75);
     }
     pub fn icon(&self, x: f32, y: f32, name: &str, size: f32, c: u32) {
-        let k = size / 24.;
-        let w = 1.7 * k;
-        let stroke = |v: &[(f32, f32)]| {
-            let mut prev = None;
-            for &(a, b) in v {
-                let u = x + (a - 12.) * k;
-                let z = y + (b - 12.) * k;
-                if let Some((i, j)) = prev {
-                    self.line(i, j, u, z, c, 1., w)
-                }
-                self.dot(u, z, w / 2., c, 1.);
-                prev = Some((u, z))
-            }
-        };
-        let ring = |a: f32, b: f32, d: f32| {
-            self.ring(x + (a - 12.) * k, y + (b - 12.) * k, d * k, c, 1., w)
-        };
-        match name {
-            "lock" | "unlock" => {
-                let body = r(x - 8. * k, y - 1. * k, 16. * k, 11. * k);
-                self.edge(body, 2.5 * k, c, 1.);
-                stroke(&[
-                    (7., 11.),
-                    (7., 7.),
-                    (7.5, 5.),
-                    (9., 3.5),
-                    (11., 2.7),
-                    (13., 2.7),
-                    (15., 3.5),
-                    (16.5, 5.),
-                    (17., 7.),
-                ]);
-                if name == "lock" {
-                    stroke(&[(17., 7.), (17., 11.)]);
-                }
-                stroke(&[(12., 15.), (12., 18.)])
-            }
-            "gear" => {
-                let mut pts = vec![];
-                for i in 0..8 {
-                    for (a, d) in [
-                        (-0.29, 7.1),
-                        (-0.20, 7.6),
-                        (-0.15, 9.4),
-                        (0.15, 9.4),
-                        (0.20, 7.6),
-                        (0.29, 7.1),
-                    ] {
-                        let angle = i as f32 * std::f32::consts::FRAC_PI_4 + a;
-                        pts.push((12. + d * angle.cos(), 12. + d * angle.sin()))
-                    }
-                }
-                pts.push(pts[0]);
-                stroke(&pts);
-                ring(12., 12., 3.1)
-            }
-            "grid" => {
-                for a in [-5., 5.] {
-                    for b in [-5., 5.] {
-                        self.edge(
-                            r(x + (a - 3.75) * k, y + (b - 3.75) * k, 7.5 * k, 7.5 * k),
-                            1.7 * k,
-                            c,
-                            1.,
-                        )
-                    }
-                }
-            }
-            "chip" => {
-                self.edge(r(x - 7. * k, y - 7. * k, 14. * k, 14. * k), 3., c, 1.);
-                self.edge(r(x - 3. * k, y - 3. * k, 6. * k, 6. * k), 1., c, 1.);
-                for a in [9., 15.] {
-                    for (b, e) in [(2., 5.), (19., 22.)] {
-                        stroke(&[(a, b), (a, e)]);
-                        stroke(&[(b, a), (e, a)])
-                    }
-                }
-            }
-            "clock" => {
-                ring(12., 12., 9.);
-                stroke(&[(12., 6.), (12., 12.), (16., 14.)])
-            }
-            "memory" => {
-                stroke(&[(3., 6.), (21., 6.), (21., 17.), (3., 17.), (3., 6.)]);
-                for i in [7., 12., 17.] {
-                    stroke(&[(i, 10.), (i, 13.)]);
-                    stroke(&[(i, 17.), (i, 19.)])
-                }
-            }
-            "bolt" => stroke(&[
-                (14., 2.),
-                (4., 14.),
-                (11., 14.),
-                (10., 22.),
-                (20., 9.5),
-                (13., 9.5),
-                (14., 2.),
-            ]),
-            "therm" => {
-                stroke(&[
-                    (9., 14.),
-                    (9., 5.),
-                    (10., 3.),
-                    (12., 2.5),
-                    (14., 3.),
-                    (15., 5.),
-                    (15., 14.),
-                    (16.5, 16.),
-                    (16., 19.),
-                    (14., 21.),
-                    (10., 21.),
-                    (8., 19.),
-                    (7.5, 16.),
-                    (9., 14.),
-                ]);
-                stroke(&[(12., 11.), (12., 17.)])
-            }
-            "pulse" => stroke(&[
-                (2., 12.),
-                (6., 12.),
-                (10., 3.),
-                (14., 21.),
-                (18., 12.),
-                (22., 12.),
-            ]),
-            "curve" => {
-                stroke(&[
-                    (3., 17.),
-                    (7., 16.),
-                    (10., 13.),
-                    (14., 8.),
-                    (17., 6.),
-                    (21., 6.),
-                ]);
-                ring(4., 17., 2.);
-                ring(20., 6., 2.)
-            }
-            "sliders" => {
-                for (u, v) in [(8., 7.), (16., 17.)] {
-                    stroke(&[(3., v), (u - 2., v)]);
-                    ring(u, v, 2.5);
-                    stroke(&[(u + 2., v), (21., v)])
-                }
-            }
-            "monitor" => {
-                stroke(&[(3., 4.), (21., 4.), (21., 17.), (3., 17.), (3., 4.)]);
-                stroke(&[(8., 21.), (16., 21.)]);
-                stroke(&[(12., 17.), (12., 21.)])
-            }
-            "save" => {
-                stroke(&[
-                    (4., 3.),
-                    (16., 3.),
-                    (21., 8.),
-                    (21., 21.),
-                    (4., 21.),
-                    (4., 3.),
-                ]);
-                stroke(&[(8., 3.), (8., 9.), (16., 9.), (16., 3.)]);
-                stroke(&[(8., 21.), (8., 14.), (17., 14.), (17., 21.)])
-            }
-            "check" => stroke(&[(4., 12.), (10., 18.), (21., 6.)]),
-            "undo" | "redo" => {
-                let f = |a| if name == "undo" { a } else { 24. - a };
-                stroke(&[(f(9.), 4.), (f(3.), 10.), (f(9.), 16.)]);
-                stroke(&[
-                    (f(4.), 10.),
-                    (f(15.), 10.),
-                    (f(19.), 12.),
-                    (f(21.), 15.),
-                    (f(21.), 19.),
-                ])
-            }
-            "expand" | "shrink" => {
-                for (a, b) in [(1., 1.), (-1., -1.), (1., -1.), (-1., 1.)] {
-                    let (q, t) = if name == "expand" { (8., 3.) } else { (3., 8.) };
-                    stroke(&[
-                        (12. + a * t, 12. + b * q),
-                        (12. + a * q, 12. + b * q),
-                        (12. + a * q, 12. + b * t),
-                    ])
-                }
-            }
-            "plus" => {
-                stroke(&[(4., 12.), (20., 12.)]);
-                stroke(&[(12., 4.), (12., 20.)])
-            }
-            "minus" => stroke(&[(4., 12.), (20., 12.)]),
-            "close" => {
-                stroke(&[(5., 5.), (19., 19.)]);
-                stroke(&[(5., 19.), (19., 5.)])
-            }
-            "max" => stroke(&[(5., 5.), (19., 5.), (19., 19.), (5., 19.), (5., 5.)]),
-            "restore" => {
-                stroke(&[(4., 8.), (16., 8.), (16., 20.), (4., 20.), (4., 8.)]);
-                stroke(&[(8., 7.), (8., 4.), (20., 4.), (20., 16.), (17., 16.)])
-            }
-            "flat" => stroke(&[(3., 19.), (10., 9.), (22., 9.)]),
-            "fan" => {
-                ring(12., 12., 2.);
-                for i in 0..3 {
-                    let a = i as f32 * std::f32::consts::TAU / 3.;
-                    let mut v = vec![];
-                    for (u, b) in [
-                        (0., -2.),
-                        (1., -7.),
-                        (4., -9.),
-                        (7., -7.),
-                        (8., -4.),
-                        (5., -4.),
-                        (2., -1.),
-                    ] {
-                        v.push((
-                            12. + a.cos() * u - a.sin() * b,
-                            12. + a.sin() * u + a.cos() * b,
-                        ))
-                    }
-                    stroke(&v)
-                }
-            }
-            "power" => {
-                let v: Vec<_> = (0..27)
-                    .map(|i| {
-                        let a = 0.6 + i as f32 * 5.08 / 26.;
-                        (12. + a.sin() * 9., 12. - a.cos() * 9.)
-                    })
-                    .collect();
-                stroke(&v);
-                stroke(&[(12., 2.), (12., 11.)])
-            }
-            "back" => {
-                stroke(&[(10., 5.), (3., 12.), (10., 19.)]);
-                stroke(&[(4., 12.), (21., 12.)])
-            }
-            _ => {}
+        // The GPUI sprite atlas caches each vector mask by path and pixel size.
+        macro_rules! svg {
+            ($file:literal) => {
+                (
+                    concat!("icons/", $file, ".svg"),
+                    include_bytes!(concat!("../assets/icons/", $file, ".svg")).as_slice(),
+                )
+            };
         }
+        let (key, data) = match name {
+            "grid" => svg!("layout-dashboard"),
+            "sliders" => svg!("sliders-horizontal"),
+            "monitor" => svg!("monitor"),
+            "pulse" => svg!("activity"),
+            "chip" => svg!("cpu"),
+            "gear" => svg!("settings"),
+            "curve" => svg!("spline"),
+            "fan" => svg!("fan"),
+            "usage" => svg!("gauge"),
+            "clock" => svg!("clock-3"),
+            "memory" => svg!("memory-stick"),
+            "therm" => svg!("thermometer"),
+            "bolt" => svg!("zap"),
+            "power" => svg!("power"),
+            "lock" => svg!("lock-keyhole"),
+            "unlock" => svg!("lock-keyhole-open"),
+            "save" => svg!("save"),
+            "check" => svg!("check"),
+            "undo" => svg!("undo-2"),
+            "redo" => svg!("redo-2"),
+            "expand" => svg!("maximize"),
+            "shrink" => svg!("minimize"),
+            "minus" => svg!("minus"),
+            "plus" => svg!("plus"),
+            "close" => svg!("x"),
+            "max" => svg!("square"),
+            "restore" => svg!("copy"),
+            "back" => svg!("arrow-left"),
+            "detach" => svg!("external-link"),
+            "dock" => svg!("panel-top"),
+            "flat" => svg!("chart-line"),
+            _ => {
+                debug_assert!(false, "unknown icon {name}");
+                return;
+            }
+        };
+        let (window, cx) = &mut *self.frame.borrow_mut();
+        let rect = r(x - size * 0.5, y - size * 0.5, size, size);
+        let _ = window.paint_svg(
+            bounds(rect),
+            key.into(),
+            Some(data),
+            ui::TransformationMatrix::unit(),
+            color(c, 1.),
+            cx,
+        );
     }
-}
-
-// DirectWrite may append an optical size (14pt) to a registered family.
-static FONTS: std::sync::OnceLock<[ui::SharedString; 2]> = std::sync::OnceLock::new();
-pub fn set_fonts(normal: String, strong: String) {
-    FONTS.get_or_init(|| [normal.into(), strong.into()]);
 }

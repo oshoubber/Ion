@@ -13,8 +13,36 @@ use windows::{
 };
 const WIDTH: i32 = 308;
 const HEIGHT: i32 = 281;
+// The detached window uses GDI, which cannot see GPUI's DirectWrite collection.
+// Memory-backed fonts are private to Ion and released when the window closes.
+struct MonitorFonts([HANDLE; 2]);
+impl MonitorFonts {
+    fn load() -> Self {
+        Self(FONTS.map(|bytes| {
+            let mut count = 0;
+            unsafe {
+                AddFontMemResourceEx(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    None,
+                    &raw mut count,
+                )
+            }
+        }))
+    }
+}
+impl Drop for MonitorFonts {
+    fn drop(&mut self) {
+        for handle in self.0 {
+            if !handle.is_invalid() {
+                let _ = unsafe { RemoveFontMemResourceEx(handle) };
+            }
+        }
+    }
+}
 #[derive(Default)]
 struct Mini {
+    _fonts: Option<MonitorFonts>,
     h: HWND,
     hover: u8,
     held: u8,
@@ -105,6 +133,7 @@ pub fn toggle(main: HWND) -> Result<()> {
         MINI.with(|s| {
             *s.borrow_mut() = Mini {
                 h: hwnd,
+                _fonts: Some(MonitorFonts::load()),
                 ..Default::default()
             }
         });
@@ -274,7 +303,7 @@ fn draw(h: HWND, m: &Mini, dpi: f32) {
                 0,
                 0,
                 0,
-                if bold { 650 } else { 450 },
+                if bold { 500 } else { 400 },
                 0,
                 0,
                 0,
@@ -283,7 +312,12 @@ fn draw(h: HWND, m: &Mini, dpi: f32) {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 0,
-                w!("Segoe UI"),
+                // GDI uses the legacy family name for the medium file.
+                if bold {
+                    w!("IBM Plex Sans Medm")
+                } else {
+                    w!("IBM Plex Sans")
+                },
             );
             let orig = SelectObject(dc, f.into());
             SetTextColor(dc, color(c));
