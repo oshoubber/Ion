@@ -1,0 +1,100 @@
+name: Build and publish Ion
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ion-stable
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'oshoubber/Ion' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select a new stable version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable Cargo version' }
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'
+          if ($LASTEXITCODE) {throw 'Could not list releases'}
+          foreach ($tag in $tags) {
+            if ($tag -cmatch '^v(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -ge [version]$version) {
+              Write-Host "Already released $tag or newer. Skipping publication."
+              exit 0
+            }
+          }
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+      - name: Test and package Windows x64
+        if: steps.version.outputs.tag != ''
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cargo test --locked --release
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cargo build --locked --release
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/Ion.exe dist/Ion.exe
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.tag != ''
+        with:
+          name: Ion-Windows-x64
+          path: dist/Ion.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Ion-Windows-x64
+          path: dist
+      - name: Verify public pin and sign the exact Windows build
+        env:
+          ION_UPDATE_KEY: ${{ secrets.ION_UPDATE_KEY }}
+        run: node scripts/sign-update.mjs "$TAG"
+      - name: Publish new stable version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          tags=$(gh api --paginate "$repo/tags?per_page=100" --jq '.[].name')
+          if grep -Fxq "$TAG" <<< "$tags"; then echo "Tag already exists"; exit 1; fi
+          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          while read -r latest; do
+            [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            test "$latest" != "$TAG"
+            test "$(printf '%s\n' "$latest" "$TAG" | sort -V | tail -1)" = "$TAG"
+          done <<< "$releases"
+          (cd dist && sha256sum Ion.exe > Ion.exe.sha256)
+          notes=(--generate-notes)
+          if [[ -f "docs/releases/$TAG.md" ]]; then notes=(--notes-file "docs/releases/$TAG.md"); fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Ion $TAG for Windows" "${notes[@]}" --latest \
+            dist/Ion.exe dist/Ion.exe.sha256 dist/update.json dist/update.json.sig

@@ -1,0 +1,2109 @@
+use crate::{
+    app::*,
+    gpu::{self, LABELS},
+    model::*,
+    paint::*,
+};
+use std::time::Instant;
+const QUIET: u8 = 0;
+const PILL: u8 = 1;
+const PRIMARY: u8 = 2;
+const SELECT: u8 = 3;
+fn near(v: &mut f32, on: bool, dt: f32, rise: f32, fall: f32) -> bool {
+    let end = if on { 1. } else { 0. };
+    if on {
+        *v = (*v + dt / rise).min(1.)
+    } else {
+        *v = (*v - dt / fall).max(0.)
+    }
+    *v != end
+}
+fn eased(t: f32) -> f32 {
+    t * t * (3. - 2. * t)
+}
+const HUES: [u32; 6] = [0x54ebbb, 0x49d9fc, 0x8c95ff, 0xcf82ff, 0xff78b5, 0xffab73];
+fn spectrum(t: f32) -> u32 {
+    let hues = HUES;
+    let v = t.clamp(0., 1.) * 4.999;
+    mix(hues[v as usize], hues[v as usize + 1], v.fract())
+}
+impl App {
+    pub fn frame(&mut self, p: &Paint) -> windows::core::Result<()> {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(0.1);
+        self.last = now;
+        self.width = p.size.0 as f32 / p.dpi;
+        self.height = p.size.1 as f32 / p.dpi;
+        let w = self.width;
+        let h = self.height;
+        let motion = !self.reduced && !self.prefs.0[3];
+        let step = if motion { dt } else { 1. };
+        let mut moving = false;
+        for (id, a) in &mut self.anim {
+            moving |= near(&mut a.hot, *id == self.hot, step, 0.105, 0.19);
+            moving |= near(&mut a.down, *id == self.down, step, 0.055, 0.145);
+        }
+        self.fade = (self.fade - step / 0.26).max(0.);
+        moving |= self.fade > 0.;
+        self.interactive = moving
+            || self.down != Id::None
+            || self.panel_out
+            || (self.modal.is_some() && self.panel_alpha < 1.);
+        let animate = motion;
+        if animate {
+            self.travel = (self.travel + dt * 0.0071) % (4. * std::f32::consts::TAU)
+        }
+        moving |= animate
+            || (matches!(self.page, 1 | 4)
+                && self.phase() < 1.
+                && self.modal.is_none()
+                && crate::charts::changing(
+                    &self.history,
+                    if self.page == 4 {
+                        self.metric..self.metric + 1
+                    } else {
+                        0..10
+                    },
+                ));
+        let covered = if self.page == 4 {
+            self.overview_panel().inset(12.)
+        } else {
+            R::default()
+        };
+        p.begin([
+            p.size.0 as f32,
+            p.size.1 as f32,
+            self.travel,
+            0.88,
+            covered.x * p.dpi,
+            covered.y * p.dpi,
+            covered.right() * p.dpi,
+            covered.bottom() * p.dpi,
+        ]);
+        self.hits.clear();
+        self.header(p);
+        if self.page == 4 {
+            self.dashboard(p)
+        } else if self.page == 0 && self.board.is_some() {
+            self.tuning(p)
+        } else if self.page == 0 {
+            let b = r(32., 110., w - 64., h - 160.);
+            p.panel(b);
+            p.text(b, &self.problem, 18., true, DIM, 1)
+        } else if self.page == 1 {
+            self.monitor(p)
+        } else if self.page == 2 {
+            self.system(p)
+        } else {
+            self.settings(p)
+        }
+        if self.fade > 0. {
+            p.fill(r(0., 68., w, h - 68.), 0., 0x0a0a11, 0.7 * eased(self.fade))
+        }
+        if let Some(modal) = self.modal {
+            moving |= near(&mut self.panel_alpha, !self.panel_out, step, 0.175, 0.125);
+            self.hits.clear();
+            self.dialog(p, modal);
+            if self.panel_alpha <= 0. && self.panel_out {
+                self.modal = None;
+                self.panel_out = false;
+                self.focus = Id::None;
+                moving = true
+            }
+        } else {
+            self.panel_out = false;
+            if !self.notice.is_empty() {
+                let bw = (self.notice.chars().count() as f32 * 7.5 + 46.).min(w - 52.);
+                let b = r(
+                    (w - bw) / 2.,
+                    if self.page == 0 && !self.expanded {
+                        75.
+                    } else {
+                        h - 137.
+                    },
+                    bw,
+                    38.,
+                );
+                p.fill(b, 19., 0x252833, 1.);
+                p.edge(b, 19., ACC, 0.45);
+                p.text(b, &self.notice, 13., true, INK, 1);
+            } else if self.tool
+                && let Some(hit) = self.hits.iter().find(|a| a.id == self.hot)
+                && !hit.label.is_empty()
+                && !matches!(
+                    self.hot,
+                    Id::Node(_) | Id::Plot | Id::Slider(_) | Id::Series | Id::Metric(_)
+                )
+            {
+                let bw = hit.label.chars().count() as f32 * 7. + 30.;
+                let by = if hit.b.bottom() > h - 64. {
+                    hit.b.y - 42.
+                } else {
+                    hit.b.bottom() + 7.
+                };
+                let b = r(
+                    (hit.b.cx() - bw / 2.).clamp(6., (w - bw - 6.).max(6.)),
+                    by,
+                    bw,
+                    32.,
+                );
+                p.fill(b, 12., 0x292a37, 1.);
+                p.edge(b, 12., 0x494b5d, 1.);
+                p.text(b, &hit.label, 12., false, INK, 1);
+            }
+        }
+        if self.down == Id::None && self.hot != self.hit(self.mouse.0, self.mouse.1) {
+            self.hot = self.hit(self.mouse.0, self.mouse.1);
+            self.tool = false;
+            self.hover_time = Instant::now();
+            moving = true
+        }
+        for h in &self.hits {
+            if self.focus == h.id {
+                let b = h.b.inset(-2.);
+                p.edge(b, b.h.min(b.w) * 0.5, ACC, 1.);
+            }
+        }
+        self.rendering = moving;
+        p.end()
+    }
+    fn target(&mut self, id: Id, b: R, label: &str, enabled: bool) -> (f32, f32) {
+        self.hits.push(Hit {
+            id,
+            b,
+            label: label.into(),
+            enabled,
+        });
+        let a = self.anim.entry(id).or_insert(Anim { hot: 0., down: 0. });
+        if enabled {
+            (eased(a.hot), eased(a.down))
+        } else {
+            (0., 0.)
+        }
+    }
+    fn btn(
+        &mut self,
+        p: &Paint,
+        b: R,
+        id: Id,
+        label: &str,
+        icon: &str,
+        style: u8,
+        enabled: bool,
+        tip: &str,
+    ) {
+        let (k, d) = self.target(id, b, tip, enabled);
+        let mut b = b;
+        if style == PRIMARY {
+            b.y -= k * (1. - d)
+        }
+        let rad = b.h / 2.;
+        let mut ink = if enabled { mix(DIM, INK, k) } else { 0x5e6071 };
+        match style {
+            PRIMARY => {
+                let fill = if enabled {
+                    mix(mix(ACC, 0xffffff, k * 0.24), 0x070911, d * 0.15)
+                } else {
+                    0x333744
+                };
+                if enabled {
+                    for i in [2., 4., 7., 10.] {
+                        p.fill(
+                            b.inset(-i),
+                            rad + i,
+                            ACC,
+                            (0.048 + 0.028 * k) * (1. - d * 0.55),
+                        )
+                    }
+                }
+                p.fill(b, rad, fill, 1.);
+                p.edge(
+                    b,
+                    rad,
+                    0xffffff,
+                    if enabled { 0.38 + k * 0.32 } else { 0.05 },
+                );
+                ink = if enabled { 0x09131a } else { 0xa1a6b5 };
+            }
+            PILL => {
+                p.fill(b, rad, mix(mix(0x20212c, 0x323442, k), 0x111219, d), 1.);
+                p.edge(b, rad, mix(0x3b3c4a, ACC, k * 0.46), 1.);
+                if enabled {
+                    ink = 0xe7e8f4
+                }
+            }
+            SELECT => {
+                p.fill(b, rad, mix(0x21313e, 0x294355, k), 1.);
+                p.edge(b, rad, ACC, 0.36 + 0.34 * k);
+                ink = ACC
+            }
+            _ => {
+                let close = id == Id::Close;
+                p.fill(
+                    b,
+                    rad,
+                    if close { 0xd9435a } else { INK },
+                    if close {
+                        k * 0.94
+                    } else {
+                        0.095 * k + 0.075 * d
+                    },
+                );
+                if close && k > 0. {
+                    ink = INK
+                }
+            }
+        }
+        let fs = if style == PRIMARY {
+            15.
+        } else if b.h < 34. {
+            13.
+        } else {
+            14.
+        };
+        let is_nav = matches!(id, Id::Nav(_));
+        let text_width = if icon.is_empty() || label.is_empty() {
+            0.
+        } else {
+            p.measure(label, fs)
+        };
+        if !icon.is_empty() {
+            let sz = match id {
+                Id::Cog => 20.,
+                Id::Min | Id::Max | Id::Close => 16.,
+                _ => 18.,
+            };
+            let xx = if label.is_empty() {
+                b.cx()
+            } else {
+                b.cx() - (text_width + 7.) * 0.5
+            };
+            p.icon(xx, b.cy(), icon, sz, ink);
+        }
+        if !label.is_empty() {
+            let txt = if icon.is_empty() {
+                b
+            } else {
+                r(b.x + 25., b.y, b.w - 25., b.h)
+            };
+            p.text(
+                txt,
+                label,
+                fs,
+                true,
+                if is_nav && style == SELECT { INK } else { ink },
+                1,
+            );
+        }
+    }
+    fn header(&mut self, p: &Paint) {
+        let w = self.width;
+        p.logo(r(25., 13., 42., 42.));
+        p.text(r(74., 11., 100., 44.), "Ion", 28., true, INK, 0);
+        let rail = r((w - 488.) / 2., 11., 488., 46.);
+        p.fill(rail, 23., 0x11131c, 1.);
+        p.edge(rail, 23., 0x323444, 1.);
+        for (i, (n, s, g)) in [
+            (4, "Overview", "grid"),
+            (0, "Tuning", "sliders"),
+            (1, "Monitor", "pulse"),
+            (2, "System", "monitor"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.btn(
+                p,
+                r(rail.x + 4. + i as f32 * 120., 15., 120., 38.),
+                Id::Nav(n),
+                s,
+                g,
+                if self.page == n { SELECT } else { QUIET },
+                true,
+                s,
+            );
+        }
+        self.btn(
+            p,
+            r(w - 195., 14., 40., 40.),
+            Id::Cog,
+            "",
+            "gear",
+            if self.page == 3 { SELECT } else { QUIET },
+            true,
+            "Settings",
+        );
+        if self.updates.view.lock().unwrap().version.is_some() {
+            p.dot(w - 161., 20., 4., LIME, 1.);
+        }
+        p.line(w - 145., 24., w - 145., 44., INK, 0.2, 1.);
+        for (i, (id, g, s)) in [
+            (Id::Min, "minus", "Minimize"),
+            (
+                Id::Max,
+                if self.maximized { "restore" } else { "max" },
+                "Maximize or restore",
+            ),
+            (Id::Close, "close", "Close"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.btn(
+                p,
+                r(w - 135. + 42. * i as f32, 15., 38., 38.),
+                id,
+                "",
+                g,
+                QUIET,
+                true,
+                s,
+            )
+        }
+    }
+    fn title(&self, p: &Paint, s: &str) {
+        p.text(r(33., 72., self.width - 320., 44.), s, 25., true, INK, 0);
+        let live = self.ready && self.sample.val[3].is_some();
+        let status = if self.dry {
+            "Rehearsal"
+        } else if live {
+            "Live"
+        } else {
+            "Offline"
+        };
+        let b = r(
+            self.width - if self.dry { 138. } else { 110. },
+            79.,
+            if self.dry { 108. } else { 80. },
+            31.,
+        );
+        let color = if self.dry {
+            SUN
+        } else if live {
+            LIME
+        } else {
+            PINK
+        };
+        p.fill(b, 16., 0x121922, 1.);
+        p.edge(b, 16., color, 0.23);
+        p.dot(b.x + 17., b.cy(), 6., color, 0.12);
+        p.dot(b.x + 17., b.cy(), 3., color, 1.);
+        p.text(
+            r(b.x + 26., b.y, b.w - 31., 31.),
+            status,
+            13.,
+            true,
+            color,
+            1,
+        );
+    }
+    fn tuning(&mut self, p: &Paint) {
+        let (w, h) = (self.width, self.height);
+        let top = if self.expanded { 80. } else { 128. };
+        if !self.expanded {
+            p.text(
+                r(32., 72., w - 475., 44.),
+                &self.b().name,
+                23.,
+                true,
+                INK,
+                0,
+            );
+            let ids = if self.tab == 0 {
+                [(0, "clock"), (2, "bolt"), (3, "therm")]
+            } else {
+                [(7, "fan"), (6, "pulse"), (3, "therm")]
+            };
+            let mut edge = w - 33.;
+            for (id, icon) in ids.into_iter().rev() {
+                let value =
+                    self.sample.val[id].map_or("—".into(), |n| format!("{n} {}", gpu::UNITS[id]));
+                let width = p.measure(&value, 14.) + 4.;
+                p.text(r(edge - width, 78., width, 32.), &value, 14., true, INK, 2);
+                p.icon(edge - width - 13., 94., icon, 17., COLORS[id]);
+                edge -= if id == 3 { 106. } else { 133. };
+            }
+        }
+        let side = if self.expanded {
+            0.
+        } else {
+            (w * 0.276).clamp(296., 350.)
+        };
+        let gap = if self.expanded { 0. } else { 16. };
+        let b = r(24., top, w - 48. - side - gap, h - top - 105.);
+        p.panel(b);
+        self.chart(p, b);
+        if !self.expanded {
+            self.controls(p, r(w - 24. - side, top, side, b.h))
+        }
+        self.footer(p, r(24., h - 89., w - 48., 69.))
+    }
+    fn controls(&mut self, p: &Paint, b: R) {
+        p.panel(b);
+        let x = b.x + 22.;
+        let right = b.right() - 22.;
+        let width = right - x;
+        let active = self.session.is_none();
+        let core = self.tab == 0;
+        let mode = self.e().d.mode;
+        let rail = r(x - 3., b.y + 13., width + 6., 40.);
+        p.fill(rail, 20., 0x0c0d14, 1.);
+        p.edge(rail, 20., 0x313242, 1.);
+        if core {
+            for (i, label) in ["Clocks", "Limits"].into_iter().enumerate() {
+                let selected = self.limits == (i == 1);
+                self.btn(
+                    p,
+                    r(x + i as f32 * width * 0.5, rail.y + 3., width * 0.5, 34.),
+                    Id::Limits(i == 1),
+                    label,
+                    "",
+                    if selected { SELECT } else { QUIET },
+                    true,
+                    if i == 0 {
+                        "Core and memory offsets"
+                    } else {
+                        "Power, thermal cutoff and voltage boost"
+                    },
+                );
+            }
+        } else {
+            for (i, (name, desc)) in [
+                ("Auto", "GPU firmware manages fan speed"),
+                ("Fixed", "Set a speed with a thermal safety floor"),
+                ("Curve", "Follow your temperature curve"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.btn(
+                    p,
+                    r(x + i as f32 * width / 3., rail.y + 3., width / 3., 34.),
+                    Id::Mode(i),
+                    name,
+                    "",
+                    if mode == i { SELECT } else { QUIET },
+                    active,
+                    desc,
+                );
+            }
+        }
+        let fields: &[usize] = if !core {
+            if mode == 1 { &[FAN] } else { &[] }
+        } else if self.limits {
+            &[POWER, TEMP, VOLT]
+        } else {
+            &[CORE, MEM]
+        };
+        let dy = ((b.h - 213.) / 3.).clamp(73., 105.);
+        for (k, &i) in fields.iter().enumerate() {
+            let cy = b.y + 84. + k as f32 * dy;
+            p.text(
+                r(x, cy, width - 102., 28.),
+                NAMES[i],
+                14.,
+                true,
+                0xe6e6f0,
+                0,
+            );
+            let enabled = active && self.b().bounds[i].0 != self.b().bounds[i].1;
+            self.field(p, r(right - 103., cy, 103., 28.), i, enabled);
+            self.slider(p, r(x + 11., cy + 50., width - 22., 4.), i, enabled);
+        }
+        let split = b.y + 77. + fields.len() as f32 * dy;
+        if !fields.is_empty() {
+            p.line(x, split, right, split, INK, 0.09, 1.);
+        }
+        if core && self.limits {
+            p.text(
+                r(x, split + 16., width, 26.),
+                "Temperature cutoff",
+                14.,
+                true,
+                INK,
+                0,
+            );
+            for (i, t) in [
+                "Ion ends the tuning session",
+                "when the GPU reaches this limit.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                p.text(
+                    r(x, split + 46. + i as f32 * 21., width, 22.),
+                    t,
+                    13.,
+                    false,
+                    DIM,
+                    0,
+                );
+            }
+        } else {
+            let vx = self.val(X);
+            let (name, rows) = if core {
+                let current = self
+                    .current
+                    .as_ref()
+                    .and_then(|c| c.iter().find(|p| p.0 == vx))
+                    .map(|p| p.1);
+                let draft = self.val(Y);
+                (
+                    format!("At {vx} mV"),
+                    [
+                        (
+                            "Current",
+                            current.map_or("—".into(), |v| format!("{v} MHz")),
+                        ),
+                        ("Draft", format!("{draft} MHz")),
+                        (
+                            "Change",
+                            current.map_or("—".into(), |v| format!("{:+} MHz", draft - v)),
+                        ),
+                    ],
+                )
+            } else {
+                let live = |i: usize| {
+                    self.sample.val[i].map_or("—".into(), |v| format!("{v} {}", gpu::UNITS[i]))
+                };
+                (
+                    ["Automatic control", "Fixed speed", "Custom curve"][mode].to_owned(),
+                    [
+                        ("Temperature", live(3)),
+                        ("Current speed", live(6)),
+                        (
+                            "Draft target",
+                            if mode == 0 {
+                                "Firmware".into()
+                            } else {
+                                self.sample.val[3].map_or("—".into(), |t| {
+                                    format!("{} %", self.e().d.fan_value(t))
+                                })
+                            },
+                        ),
+                    ],
+                )
+            };
+            p.text(r(x, split + 20., width, 26.), &name, 15., true, INK, 0);
+            for (i, (label, value)) in rows.iter().enumerate() {
+                let row = r(x, split + 57. + i as f32 * 32., width, 27.);
+                p.text(row, label, 14., false, DIM, 0);
+                p.text(row, value, 14., true, if i == 1 { ACC } else { INK }, 2)
+            }
+            if core
+                && self.show_stock
+                && let Some(stock) = &self.b().stock
+                && let Some((_, mhz)) = stock.raw.iter().find(|(mv, _)| *mv == vx)
+            {
+                let row = r(x, split + 153., width, 27.);
+                p.text(row, "Stock", 14., false, DIM, 0);
+                p.text(row, &format!("{mhz} MHz"), 14., true, 0x53edc6, 2);
+            }
+            if !core {
+                let help = [
+                    [
+                        "The GPU manages fan speed.",
+                        "Select Curve to use your points.",
+                    ],
+                    [
+                        "Ion raises the speed as needed",
+                        "to protect the GPU from heat.",
+                    ],
+                    [
+                        "Ion follows your curve and raises",
+                        "speed as needed for cooling.",
+                    ],
+                ][mode];
+                for (i, t) in help.iter().enumerate() {
+                    p.text(
+                        r(x, split + 177. + i as f32 * 22., width, 24.),
+                        t,
+                        13.,
+                        false,
+                        DIM,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+    fn field(&mut self, p: &Paint, b: R, i: usize, enabled: bool) {
+        let label = if self.tab == 1 && i == X {
+            "GPU temperature"
+        } else if self.tab == 1 && i == Y {
+            "Fan duty"
+        } else {
+            NAMES[i]
+        };
+        let (k, _) = self.target(Id::Field(i), b, label, enabled);
+        let edit = self.input.as_ref().filter(|a| a.0 == i);
+        let unit = if self.tab == 1 && i == X {
+            "°C"
+        } else if self.tab == 1 && i == Y {
+            "%"
+        } else {
+            UNITS[i]
+        };
+        let v = self.val(i);
+        let mut s = if (i == CORE || i == MEM) && v > 0 {
+            format!("+{v}")
+        } else {
+            v.to_string()
+        };
+        if let Some((_, typed, sel)) = edit {
+            s = typed.clone();
+            if !sel {
+                s.push('|')
+            }
+        }
+        p.fill(
+            b,
+            b.h / 2.,
+            if edit.is_some_and(|a| a.2) {
+                0x27415a
+            } else {
+                0x0c0d14
+            },
+            1.,
+        );
+        p.edge(
+            b,
+            b.h / 2.,
+            if edit.is_some() {
+                ACC
+            } else {
+                mix(0x383948, ACC, k * 0.65)
+            },
+            1.,
+        );
+        p.text(
+            b,
+            &format!("{s} {unit}"),
+            if i >= 6 { 14. } else { 13. },
+            true,
+            if enabled { INK } else { FAINT },
+            1,
+        )
+    }
+    fn slider(&mut self, p: &Paint, b: R, i: usize, enabled: bool) {
+        let (lo, hi) = self.b().bounds[i];
+        let t = (self.val(i) - lo) as f32 / (hi - lo).max(1) as f32;
+        let x = b.x + b.w * t;
+        let y = b.y;
+        self.tracks[i] = b;
+        let (k, d) = self.target(
+            Id::Slider(i),
+            r(x - 22., y - 19., 44., 38.),
+            NAMES[i],
+            enabled,
+        );
+        let color = if enabled { ACC } else { 0x676979 };
+        p.fill(r(b.x, y - 2., b.w, 4.), 2., 0x353746, 1.);
+        if x > b.x {
+            p.fill(r(b.x, y - 2., x - b.x, 4.), 2., color, 0.84)
+        }
+        if lo < 0 && hi > 0 {
+            let z = b.x + b.w * (-lo) as f32 / (hi - lo) as f32;
+            p.line(z, y - 4., z, y + 4., INK, 0.48, 1.)
+        }
+        let w = 26. + 2. * k - 1.5 * d;
+        let thumb = r(x - w / 2., y - 6., w, 12.);
+        for a in [2., 4., 6.] {
+            p.fill(thumb.inset(-a), 6. + a, color, 0.045 + 0.034 * k)
+        }
+        p.fill(thumb, 6., mix(color, INK, 0.15), 1.);
+        p.fill(
+            r(x - w / 2. + 1., y - 5., w - 2., 8.),
+            4.,
+            mix(color, 0xffffff, 0.66),
+            1.,
+        );
+        p.edge(thumb, 6., 0xffffff, 0.64);
+    }
+    fn footer(&mut self, p: &Paint, b: R) {
+        p.panel(b);
+        let y = b.cy();
+        let x = b.x + 21.;
+        let right = b.right() - 19.;
+        let live = self.session.is_some();
+        p.text(r(x, y - 18., 78., 36.), "Profiles", 15., true, INK, 0);
+        for i in 0..5 {
+            let u = x + 75. + i as f32 * 43.;
+            self.btn(
+                p,
+                r(u, y - 18., 36., 36.),
+                Id::Slot(i),
+                &(i + 1).to_string(),
+                "",
+                if self.slot == i { SELECT } else { PILL },
+                !live,
+                if self.slots[i] {
+                    "Load saved draft"
+                } else {
+                    "Select empty slot"
+                },
+            );
+            if self.slots[i] {
+                p.dot(u + 18., y + 12., 1.8, ACC, 1.)
+            }
+        }
+        self.btn(
+            p,
+            r(x + 297., y - 19., 93., 38.),
+            Id::Save,
+            "Save",
+            "save",
+            PILL,
+            !self.locked,
+            if self.locked {
+                "Unlock profiles before saving"
+            } else {
+                "Save profile  ·  Ctrl+S"
+            },
+        );
+        self.btn(
+            p,
+            r(x + 397., y - 19., 38., 38.),
+            Id::Lock,
+            "",
+            if self.locked { "lock" } else { "unlock" },
+            if self.locked { SELECT } else { QUIET },
+            true,
+            if self.locked {
+                "Unlock all profiles"
+            } else {
+                "Lock all profiles"
+            },
+        );
+        let status = if live {
+            "Session active"
+        } else if self.dirty() {
+            "Draft changes"
+        } else if self.blocked && !self.dry {
+            "Afterburner open"
+        } else {
+            "In sync"
+        };
+        let color = if live {
+            LIME
+        } else if self.dirty() {
+            SUN
+        } else {
+            DIM
+        };
+        let text_w = right - 282. - x - 444.;
+        if text_w > 105. {
+            p.text(
+                r(x + 444., y - 16., text_w, 32.),
+                status,
+                13.,
+                true,
+                color,
+                2,
+            )
+        }
+        self.btn(
+            p,
+            r(right - 254., y - 21., 99., 42.),
+            Id::ResetMenu,
+            "Reset  ▾",
+            "",
+            if self.reset_open { SELECT } else { PILL },
+            !live,
+            "Reset draft…",
+        );
+        self.btn(
+            p,
+            r(right - 143., y - 21., 143., 42.),
+            if live { Id::End } else { Id::Apply },
+            if live {
+                "End session"
+            } else if self.dry {
+                "Rehearse"
+            } else {
+                "Apply"
+            },
+            if live { "undo" } else { "check" },
+            PRIMARY,
+            live || self.dirty(),
+            if live {
+                "Restore pre-session settings"
+            } else {
+                "Review changes and start a 15-second trial"
+            },
+        );
+        if self.reset_open && !live {
+            self.hits.retain(|h| h.id == Id::ResetMenu);
+            let menu = r(right - 305., y - 167., 202., 136.);
+            p.fill(menu.inset(-4.), 22., 0x060711, 0.46);
+            p.fill(menu, 18., 0x1b1d29, 1.);
+            p.edge(menu, 18., 0x424654, 1.);
+            let saved = self.slots[self.slot];
+            let core = self.tab == 0;
+            let stock = !core || self.b().stock.is_some();
+            let profile = format!(
+                "{} {}",
+                if saved {
+                    "Saved profile"
+                } else {
+                    "Empty profile"
+                },
+                self.slot + 1
+            );
+            for (i, (id, label, enabled, tip)) in [
+                (
+                    Id::ResetProfile,
+                    profile.as_str(),
+                    saved,
+                    "Reload the selected profile",
+                ),
+                (
+                    Id::Reset,
+                    "Opening settings",
+                    true,
+                    "Restore all settings read at launch",
+                ),
+                (
+                    Id::ResetStock,
+                    if core {
+                        "Stock V/F curve"
+                    } else {
+                        "Automatic fan"
+                    },
+                    stock,
+                    if !stock {
+                        "No verified driver stock curve"
+                    } else if core {
+                        "Reset only the voltage curve and core offset"
+                    } else {
+                        "Return fan control to firmware"
+                    },
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.btn(
+                    p,
+                    r(menu.x + 8., menu.y + 8. + 41. * i as f32, menu.w - 16., 38.),
+                    id,
+                    label,
+                    "",
+                    QUIET,
+                    enabled,
+                    tip,
+                );
+            }
+        }
+    }
+}
+impl App {
+    fn chart(&mut self, p: &Paint, b: R) {
+        let core = self.tab == 0;
+        let wide = b.w > 695.;
+        let x = b.x + 20.;
+        let right = b.right() - 18.;
+        let y = b.y + 31.;
+        let active = self.session.is_none();
+        let first = if wide { 174. } else { 134. };
+        let rail = r(x - 3., y - 21., first + 111., 42.);
+        p.fill(rail, 21., 0x0c0d14, 1.);
+        p.edge(rail, 21., 0x303240, 1.);
+        for (i, (s, icon)) in [
+            (
+                if wide {
+                    "Voltage / frequency"
+                } else {
+                    "V/F curve"
+                },
+                "curve",
+            ),
+            ("Fan curve", "fan"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.btn(
+                p,
+                r(
+                    if i == 0 { x } else { x + first },
+                    y - 18.,
+                    if i == 0 { first } else { 105. },
+                    36.,
+                ),
+                Id::Tab(i),
+                s,
+                icon,
+                if i == self.tab { SELECT } else { QUIET },
+                true,
+                s,
+            )
+        }
+        if core {
+            let x = right - 257.;
+            if x > rail.right() + 48. {
+                p.text(r(x - 46., y - 14., 37., 28.), "Step", 12.5, true, DIM, 2);
+            }
+            let step_rail = r(x - 3., y - 18., 134., 36.);
+            p.fill(step_rail, 18., 0x0c0d14, 1.);
+            p.edge(step_rail, 18., 0x303240, 1.);
+            for (i, value) in [1, 15].into_iter().enumerate() {
+                self.btn(
+                    p,
+                    r(x + i as f32 * 64., y - 15., 64., 30.),
+                    Id::Step(value),
+                    &format!("{value} MHz"),
+                    "",
+                    if self.step == value { SELECT } else { QUIET },
+                    true,
+                    &format!("Drag or nudge by {value} MHz. Type any exact value."),
+                )
+            }
+        }
+        for (i, (id, icon, tip, ena)) in [
+            (
+                Id::Undo,
+                "undo",
+                "Undo  ·  Ctrl+Z",
+                !self.undo.is_empty() && active,
+            ),
+            (
+                Id::Redo,
+                "redo",
+                "Redo  ·  Ctrl+Shift+Z",
+                !self.redo.is_empty() && active,
+            ),
+            (
+                Id::Expand,
+                if self.expanded { "shrink" } else { "expand" },
+                "Toggle full editor",
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.btn(
+                p,
+                r(right - 114. + i as f32 * 39., y - 18., 36., 36.),
+                id,
+                "",
+                icon,
+                QUIET,
+                ena,
+                tip,
+            )
+        }
+        let plot = r(b.x + 66., b.y + 94., b.w - 103., b.h - 202.);
+        let (x0, x1) = if core {
+            let span = 800. / self.zoom;
+            let a = (self.center - span / 2.).clamp(450., 1250. - span);
+            (a, a + span)
+        } else {
+            (30., 90.)
+        };
+        self.graph = Graph {
+            b: plot,
+            x0,
+            x1,
+            y0: 0.,
+            y1: if core { 3600. } else { 100. },
+        };
+        let g = self.graph;
+        let unit = if core { "MHz" } else { "Fan %" };
+        p.text(
+            r(b.x + 12., plot.y - 32., 44., 24.),
+            unit,
+            12.,
+            true,
+            DIM,
+            2,
+        );
+        let ticks = if core { 6 } else { 5 };
+        for i in 0..=ticks {
+            let v = (g.y1 * i as f32 / ticks as f32) as i32;
+            let yy = g.py(v);
+            p.text(
+                r(b.x + 9., yy - 12., 44., 24.),
+                &v.to_string(),
+                12.5,
+                false,
+                DIM,
+                2,
+            );
+            p.line(
+                plot.x,
+                yy,
+                plot.right(),
+                yy,
+                0xd0d8ff,
+                if i == 0 { 0.19 } else { 0.085 },
+                1.,
+            );
+        }
+        let step = if !core {
+            10
+        } else if self.zoom < 1.5 {
+            100
+        } else if self.zoom < 3. {
+            50
+        } else {
+            25
+        };
+        for v in (0..=1300).step_by(step) {
+            if (v as f32) < x0 || (v as f32) > x1 {
+                continue;
+            }
+            let xx = g.px(v);
+            p.line(xx, plot.y, xx, plot.bottom(), 0xc5cbff, 0.08, 1.);
+            p.text(
+                r(xx - 22., plot.bottom() + 5., 44., 25.),
+                &v.to_string(),
+                12.5,
+                false,
+                DIM,
+                1,
+            );
+        }
+        p.text(
+            r(right - 148., plot.y - 32., 140., 24.),
+            if core {
+                "Voltage (mV)"
+            } else {
+                "Temperature (°C)"
+            },
+            12.,
+            true,
+            DIM,
+            2,
+        );
+        self.target(
+            Id::Plot,
+            plot.inset(-8.),
+            "Double-click to add a point",
+            active,
+        );
+        let mut line = Vec::new();
+        let mut base = Vec::new();
+        let reference;
+        if core {
+            let source = self
+                .current
+                .as_deref()
+                .filter(|_| self.ready)
+                .unwrap_or(&self.b().base);
+            reference = if self.ready && self.current.is_some() {
+                "Current curve"
+            } else {
+                "Opening curve"
+            };
+            for &(x, y) in source {
+                let xx = g.px(x);
+                if xx >= plot.x && xx <= plot.right() {
+                    line.push((xx, g.py(self.b().freq(&self.e().d, x))));
+                    base.push((xx, g.py(y)));
+                }
+            }
+        } else {
+            for &(x, y) in &self.line().points {
+                line.push((g.px(x), g.py(y)))
+            }
+            // Auto exposes actual duty, not the firmware's private fan map.
+            if self.session.as_ref().is_some_and(|s| s.kept) && self.e().d.mode != 0 {
+                reference = "Active fan target";
+                for t in 30..=85 {
+                    base.push((g.px(t), g.py(self.e().d.fan_value(t))))
+                }
+            } else {
+                reference = "Current fan speed";
+                if let Some(speed) = self.sample.val[6] {
+                    base.extend([(plot.x, g.py(speed)), (plot.right(), g.py(speed))]);
+                }
+            }
+        }
+        let legend_y = plot.y - 20.;
+        if base.len() > 1 {
+            p.reference(&[(plot.x, legend_y), (plot.x + 22., legend_y)]);
+            p.text(
+                r(plot.x + 29., legend_y - 12., 130., 24.),
+                reference,
+                12.,
+                false,
+                DIM,
+                0,
+            );
+        }
+        p.area(
+            &line,
+            plot.bottom(),
+            plot.y,
+            if core { 0x9976ff } else { LIME },
+        );
+        p.reference(&base);
+        if core {
+            let available = self.b().stock.is_some();
+            let enabled = self.show_stock && available;
+            let pill = r(plot.x + 130., legend_y - 12., 88., 24.);
+            let (k, _) = self.target(
+                Id::StockOverlay,
+                pill,
+                if available {
+                    "Compare with the driver stock curve"
+                } else {
+                    "Stock curve unavailable on this driver"
+                },
+                available,
+            );
+            let tint = if enabled {
+                0x53edc6
+            } else if available {
+                DIM
+            } else {
+                FAINT
+            };
+            p.fill(
+                pill,
+                12.,
+                tint,
+                if enabled { 0.13 } else { 0.04 } + k * 0.06,
+            );
+            p.edge(pill, 12., tint, if enabled { 0.55 } else { 0.2 });
+            p.text(
+                r(pill.x + 34., pill.y, 50., 24.),
+                "Stock",
+                12.,
+                true,
+                tint,
+                0,
+            );
+            for i in 0..3 {
+                p.dot(pill.x + 12. + i as f32 * 6., legend_y, 1.6, tint, 1.);
+            }
+            if enabled {
+                let path = self
+                    .b()
+                    .stock
+                    .as_ref()
+                    .unwrap()
+                    .raw
+                    .iter()
+                    .filter_map(|&(x, y)| {
+                        let xx = g.px(x);
+                        (xx >= plot.x && xx <= plot.right()).then_some((xx, g.py(y)))
+                    })
+                    .collect::<Vec<_>>();
+                p.stock(&path);
+            }
+        }
+
+        let hue = |x: f32| {
+            if core {
+                spectrum((x - plot.x) / plot.w)
+            } else {
+                LIME
+            }
+        };
+        if core {
+            let _ = p.curve(&line, plot, &HUES);
+        } else {
+            p.trace(&line, LIME, 2.5);
+        }
+        let mut sel = self.sel();
+        if let Id::Node(i) = self.hot
+            && i < self.line().points.len()
+            && self.down == Id::None
+        {
+            sel = i
+        }
+        let mut nodes = vec![];
+        for (i, &(x, y)) in self.line().points.iter().enumerate() {
+            let y = y + if core { self.e().d.v[CORE] } else { 0 };
+            let xx = g.px(x);
+            let yy = g.py(y);
+            if xx < plot.x - 0.5 || xx > plot.right() + 0.5 {
+                continue;
+            }
+            nodes.push((i, x, y, xx, yy))
+        }
+        let hover = matches!(self.hot, Id::Plot) && self.down == Id::None;
+        let label = if hover {
+            let (x, y) = g.values(self.mouse.0, self.mouse.1);
+            let x = if core {
+                self.b()
+                    .base
+                    .iter()
+                    .min_by_key(|v| (v.0 - x).abs())
+                    .unwrap()
+                    .0
+            } else {
+                x.clamp(30, 85)
+            };
+            let y = y.clamp(if core { 100 } else { self.b().bounds[FAN].0 }, g.y1 as i32);
+            Some((0, x, y, g.px(x), g.py(y)))
+        } else {
+            nodes.iter().find(|a| a.0 == sel).copied()
+        };
+        if let Some((_, vx, vy, sx, sy)) = label {
+            let c = if hover { DIM } else { hue(sx) };
+            let mut a = sy;
+            while a < plot.bottom() {
+                p.line(sx, a, sx, (a + 4.).min(plot.bottom()), c, 0.51, 1.);
+                a += 8.
+            }
+            let mut a = plot.x;
+            while a < sx {
+                p.line(a, sy, (a + 4.).min(sx), sy, c, 0.42, 1.);
+                a += 8.
+            }
+            if hover {
+                p.ring(sx, sy, 5., INK, 0.8, 1.3)
+            }
+            let bw = if core { 154. } else { 119. };
+            let bb = [
+                (14., -43.),
+                (-bw - 14., -43.),
+                (14., 14.),
+                (-bw - 14., 14.),
+                (14., -78.),
+                (-bw - 14., -78.),
+            ]
+            .into_iter()
+            .map(|(dx, dy)| r(sx + dx, sy + dy, bw, 30.))
+            .find(|b| {
+                b.x >= plot.x
+                    && b.right() <= plot.right()
+                    && b.y >= plot.y
+                    && b.bottom() <= plot.bottom()
+                    && !nodes.iter().any(|v| b.inset(-8.).has(v.3, v.4))
+            })
+            .unwrap_or_else(|| {
+                r(
+                    if sx + bw + 17. < plot.right() {
+                        sx + 14.
+                    } else {
+                        sx - bw - 14.
+                    },
+                    if sy < plot.y + 47. {
+                        sy + 14.
+                    } else {
+                        sy - 43.
+                    },
+                    bw,
+                    30.,
+                )
+            });
+            p.fill(bb, 15., 0x232332, 1.);
+            p.edge(bb, 15., c, 0.6);
+            p.text(
+                bb,
+                &if core {
+                    format!("{vx} mV  ·  {vy} MHz")
+                } else {
+                    format!("{vx} °C  ·  {vy}%")
+                },
+                13.,
+                true,
+                INK,
+                1,
+            )
+        }
+        for (i, x, y, xx, yy) in nodes {
+            let label = if core {
+                format!("{x} mV, {y} MHz")
+            } else {
+                format!("{x} degrees, {y}%")
+            };
+            let (k, _) = self.target(Id::Node(i), r(xx - 11., yy - 11., 22., 22.), &label, active);
+            let c = hue(xx);
+            if i == self.sel() {
+                p.ring(xx, yy, 10., c, 0.85, 1.4);
+                p.dot(xx, yy, 9., 0x171622, 1.)
+            }
+            p.thumb(
+                xx,
+                yy,
+                c,
+                if i == self.sel() { 5.9 } else { 4.3 + k * 1.2 },
+                k,
+            );
+        }
+        let y = b.bottom() - 68.;
+        p.line(x, y, right, y, INK, 0.10, 1.);
+        let fx = if wide { 116. } else { 101. };
+        for (i, id) in [X, Y].into_iter().enumerate() {
+            self.field(
+                p,
+                r(x + i as f32 * (fx + 7.), y + 16., fx, 36.),
+                id,
+                active && (id == Y || self.sel() > 0 && self.sel() + 1 < self.line().points.len()),
+            );
+        }
+        self.btn(
+            p,
+            r(x + 2. * fx + 26., y + 16., 36., 36.),
+            Id::Plus,
+            "",
+            "plus",
+            PILL,
+            active,
+            "Insert point  ·  Ins",
+        );
+        self.btn(
+            p,
+            r(x + 2. * fx + 69., y + 16., 36., 36.),
+            Id::Minus,
+            "",
+            "minus",
+            PILL,
+            active && self.sel() > 0 && self.sel() + 1 < self.line().points.len(),
+            "Remove point  ·  Del",
+        );
+        if core {
+            self.btn(
+                p,
+                r(right - 130., y + 16., 130., 36.),
+                Id::Flat,
+                "Flatten right",
+                "flat",
+                PILL,
+                active && self.sel() + 1 < self.line().points.len(),
+                "Hold this frequency at higher voltages",
+            )
+        } else if self.expanded {
+            self.btn(
+                p,
+                r(right - 150., y + 16., 150., 36.),
+                Id::Mode(2),
+                if self.e().d.mode == 2 {
+                    "Curve selected"
+                } else {
+                    "Use fan curve"
+                },
+                "fan",
+                if self.e().d.mode == 2 { SELECT } else { PILL },
+                active,
+                "Enable software fan control in the draft",
+            )
+        } else {
+            p.text(
+                r(right - 200., y + 14., 200., 40.),
+                "Double-click to add a point",
+                13.,
+                false,
+                DIM,
+                2,
+            );
+        }
+        if self.expanded {
+            p.text(
+                r(x + 385., y + 12., b.w - 590., 44.),
+                if core {
+                    "Double-click to add   ·   Scroll to zoom   ·   Esc to return"
+                } else {
+                    "Double-click to add   ·   Delete to remove"
+                },
+                13.,
+                false,
+                DIM,
+                1,
+            )
+        }
+    }
+    fn monitor(&mut self, p: &Paint) {
+        self.title(p, "Monitoring");
+        let floating = crate::floating::active();
+        self.btn(
+            p,
+            r(self.width - 318., 75., 168., 38.),
+            Id::Detach,
+            if floating {
+                "Dock monitor"
+            } else {
+                "Detach monitor"
+            },
+            if floating { "shrink" } else { "expand" },
+            if floating { SELECT } else { PILL },
+            true,
+            "Open or close the floating monitor",
+        );
+        let (cols, count, rows) = (5, 10, 2);
+        let cw = (self.width - 34.) / cols as f32;
+        let rh = (self.height - 160.) / rows as f32;
+        for i in 0..count {
+            let b = r(
+                24. + (i % cols) as f32 * cw,
+                130. + (i / cols) as f32 * rh,
+                cw - 14.,
+                rh - 14.,
+            );
+            p.panel(b);
+            let x = b.x + 17.;
+            let w = b.w - 34.;
+            let color = COLORS[i];
+            p.text(r(x, b.y + 9., w, 28.), LABELS[i], 14., true, DIM, 0);
+            let value = self.sample.val[i].map_or("—".into(), |a| a.to_string());
+            p.text(
+                r(x, b.y + 34., w, 34.),
+                &format!("{} {}", value, gpu::UNITS[i]),
+                21.,
+                true,
+                INK,
+                0,
+            );
+            let high = self
+                .history
+                .iter()
+                .filter_map(|s| s.val[i])
+                .max()
+                .unwrap_or(0);
+            let peak = self.peaks[i];
+            let graph = r(x, b.y + 75., w, b.h - 109.);
+            for n in 0..=3 {
+                let y = graph.y + graph.h * n as f32 / 3.;
+                p.line(x, y, x + w, y, DIM, 0.16, 1.)
+            }
+            let trace = crate::charts::Trace::new(&self.history, i, graph, peak, 60, self.phase());
+            for run in &trace.runs {
+                p.area(run, graph.bottom(), graph.y, color);
+                p.trace(run, color, 1.9);
+            }
+            if let Some((x, y)) = trace.tip {
+                p.dot(x, y, 6., color, 0.14);
+                p.dot(x, y, 3.1, color, 1.);
+            }
+            let seconds = self
+                .history
+                .len()
+                .saturating_sub(1)
+                .clamp(crate::charts::START_SPAN, 60);
+            p.text(
+                r(x, b.bottom() - 30., w, 24.),
+                &format!("−{seconds} s"),
+                12.,
+                false,
+                DIM,
+                0,
+            );
+            p.text(
+                r(x, b.bottom() - 30., w, 24.),
+                &format!("Peak  {high} {}", gpu::UNITS[i]),
+                12.,
+                false,
+                color,
+                2,
+            )
+        }
+    }
+    fn system(&mut self, p: &Paint) {
+        self.title(p, "System information");
+        let w = (self.width - 64.) / 2.;
+        for i in 0..2 {
+            let b = r(24. + i as f32 * (w + 16.), 131., w, self.height - 161.);
+            p.panel(b);
+            let x = b.x + 24.;
+            p.icon(
+                x + 12.,
+                b.y + 34.,
+                if i == 0 { "chip" } else { "monitor" },
+                24.,
+                ACC,
+            );
+            p.text(
+                r(x + 35., b.y + 12., w - 76., 44.),
+                if i == 0 { "Graphics" } else { "Computer" },
+                19.,
+                true,
+                INK,
+                0,
+            );
+            let labels = if i == 0 {
+                ["GPU", "Display driver", "Video memory", "Renderer"]
+            } else {
+                [
+                    "Processor",
+                    "Physical memory",
+                    "Motherboard",
+                    "Operating system",
+                ]
+            };
+            let values = if i == 0 {
+                [
+                    self.board
+                        .as_ref()
+                        .map_or("Unavailable".into(), |b| b.name.clone()),
+                    self.board
+                        .as_ref()
+                        .map_or("Unavailable".into(), |b| b.driver.clone()),
+                    format!("{} MiB", self.sample.total),
+                    format!("GPUI  ·  {}", p.adapter),
+                ]
+            } else {
+                self.sys.clone()
+            };
+            for j in 0..4 {
+                let y = b.y + 72. + j as f32 * ((b.h - 85.) / 4.).min(109.);
+                p.line(x, y, b.right() - 24., y, INK, 0.10, 1.);
+                p.text(r(x, y + 11., w - 48., 26.), labels[j], 14., false, DIM, 0);
+                p.text(
+                    r(x, y + 37., w - 48., 31.),
+                    &values[j],
+                    if values[j].len() > 40 { 14. } else { 16. },
+                    true,
+                    INK,
+                    0,
+                )
+            }
+        }
+    }
+    fn settings(&mut self, p: &Paint) {
+        self.btn(
+            p,
+            r(24., 78., 38., 38.),
+            Id::Back,
+            "",
+            "back",
+            PILL,
+            true,
+            "Back",
+        );
+        p.text(r(75., 72., 320., 46.), "Settings", 25., true, INK, 0);
+        let w = (self.width - 64.) / 2.;
+        let b = r(24., 131., w, self.height - 161.);
+        p.panel(b);
+        p.text(r(47., 147., 250., 35.), "General", 19., true, INK, 0);
+        use crate::updater::Phase;
+        let update = self.updates.view.lock().unwrap().clone();
+        for (i, name) in [
+            "Start with Windows",
+            "Start minimized",
+            "Check for updates daily",
+            "Reduce motion",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 198. + i as f32 * 58.;
+            let on = if i == 2 {
+                update.automatic
+            } else {
+                self.prefs.0[i]
+            };
+            let active = !(i == 2 && update.phase.busy() || i == 0 && self.dry);
+            let (k, d) = self.target(Id::Toggle(i), r(40., y - 5., w - 32., 48.), name, active);
+            p.text(
+                r(47., y, w - 120., 38.),
+                name,
+                15.,
+                true,
+                if active { INK } else { FAINT },
+                0,
+            );
+            let s = r(b.right() - 70., y + 6., 45., 25.);
+            p.fill(
+                s,
+                13.,
+                mix(if on { ACC } else { 0x343747 }, INK, k * 0.2),
+                if active { 1. } else { 0.5 },
+            );
+            p.dot(
+                s.x + if on { 32.5 } else { 12.5 },
+                s.cy(),
+                9. - d,
+                if on { 0x10121b } else { INK },
+                1.,
+            );
+            p.line(47., y + 47., b.right() - 20., y + 47., INK, 0.09, 1.);
+        }
+        p.text(r(47., 457., w - 44., 36.), "About Ion", 19., true, INK, 0);
+        p.text(
+            r(47., 500., w - 44., 26.),
+            concat!("Version ", env!("CARGO_PKG_VERSION"), "   ·   Windows x64"),
+            14.,
+            false,
+            DIM,
+            0,
+        );
+        p.text(
+            r(47., 531., w - 44., 26.),
+            "Lightfall by David Haz   ·   DM Sans",
+            14.,
+            false,
+            DIM,
+            0,
+        );
+        let v = update.version.as_deref().unwrap_or("");
+        let busy = update.phase.busy() || matches!(&update.phase, Phase::Checking);
+        let status = match &update.phase {
+            Phase::Idle => "".into(),
+            Phase::Checking => "Checking GitHub…".into(),
+            Phase::Current => "You’re up to date".into(),
+            Phase::Available => format!("Ion {v} available"),
+            Phase::Downloading(n, total) => format!("Downloading  {}%", 100 * n / (*total).max(1)),
+            Phase::Verifying => "Verifying signature…".into(),
+            Phase::Installing | Phase::Restarting => "Restarting Ion…".into(),
+            Phase::Failed(e) | Phase::CheckFailed(e) => e.clone(),
+        };
+        let install = !v.is_empty() && !matches!(&update.phase, Phase::CheckFailed(_));
+        self.btn(
+            p,
+            r(47., 579., 184., 38.),
+            Id::Update,
+            if install {
+                "Update and restart"
+            } else {
+                "Check for updates"
+            },
+            "",
+            if install { PRIMARY } else { PILL },
+            !busy,
+            if install {
+                "Install the verified Windows release"
+            } else {
+                "Check GitHub for a new version"
+            },
+        );
+        let mut line = String::new();
+        let mut y = 627.;
+        for word in status.split_whitespace() {
+            if p.measure(&format!("{line} {word}"), 13.) > w - 56. {
+                p.text(r(47., y, w - 48., 22.), &line, 13., false, DIM, 0);
+                y += 21.;
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        p.text(r(47., y, w - 48., 22.), &line, 13., false, DIM, 0);
+        let b = r(40. + w, 131., w, self.height - 161.);
+        p.panel(b);
+        let x = b.x + 23.;
+        p.text(
+            r(x, 147., w - 46., 35.),
+            "Tuning safeguards",
+            19.,
+            true,
+            INK,
+            0,
+        );
+        for (i, (title, a, z)) in [
+            (
+                "Apply for 15 seconds",
+                "Keep confirms the trial for this session. Timeout,",
+                "exit or lost sensor data triggers a restore attempt.",
+            ),
+            (
+                "Temperature cutoff",
+                "Ion ends the session at the chosen temperature.",
+                "This is a software limit while Ion is running.",
+            ),
+            (
+                "Fan control",
+                "Auto uses firmware. Fixed holds a speed. Curve",
+                "follows GPU temperature. Both have safety floors.",
+            ),
+            (
+                "Profiles",
+                "Saving or loading only changes a draft. Ion never",
+                "reapplies tuning automatically at startup.",
+            ),
+            (
+                "Recovery limits",
+                "A driver or PC freeze can prevent recovery.",
+                "A successful trial does not prove stability.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 192. + i as f32 * ((b.h - 67.) / 5.).min(108.);
+            p.text(
+                r(x, y, w - 46., 26.),
+                title,
+                15.,
+                true,
+                if i == 4 { SUN } else { ACC },
+                0,
+            );
+            for (j, s) in [a, z].into_iter().enumerate() {
+                p.text(
+                    r(x, y + 27. + 20. * j as f32, w - 46., 21.),
+                    s,
+                    14.,
+                    false,
+                    DIM,
+                    0,
+                )
+            }
+        }
+    }
+    fn dialog(&mut self, p: &Paint, m: Modal) {
+        let t = eased(self.panel_alpha);
+        let trial = m == Modal::Trial;
+        let review = m == Modal::Review;
+        let h = if review { 345. } else { 245. };
+        let b = r((self.width - 514.) * 0.5, (self.height - h) * 0.5, 514., h);
+        p.fill(r(0., 0., self.width, self.height), 0., 0x020308, 0.68 * t);
+        p.panel(b);
+        let secs = self.session.as_ref().and_then(|s| s.until).map(|end| {
+            end.saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil() as u32
+        });
+        let title = match m {
+            Modal::Quit => "Discard this draft?".to_string(),
+            Modal::Replace => "Replace this draft?".into(),
+            Modal::Overwrite => format!("Overwrite profile {}?", self.slot + 1),
+            Modal::Review => {
+                if self.dry {
+                    "Rehearse a trial?".into()
+                } else {
+                    "Test these GPU settings?".into()
+                }
+            }
+            Modal::Trial => secs.map_or("Starting the guard…".into(), |v| {
+                format!("Keep changes?   {v} s")
+            }),
+        };
+        let x = b.x + 27.;
+        let w = b.w - 54.;
+        let y = b.y + 20.;
+        p.text(r(x, y, w, 40.), &title, 22., true, INK, 0);
+        let msg = match m {
+            Modal::Review => {
+                let d = &self.e().d;
+                vec![
+                    format!(
+                        "Core {:+} MHz     Memory {:+} MHz     Boost {}%",
+                        d.v[0], d.v[1], d.v[4]
+                    ),
+                    format!(
+                        "Power {}%     Cutoff {} °C     Fans {}",
+                        d.v[2],
+                        d.v[3],
+                        ["Auto", "Fixed", "Curve"][d.mode]
+                    ),
+                    format!(
+                        "V/F curve   ·   {}    ·    {} handles",
+                        if d.lines[0] != self.b().initial.lines[0] {
+                            "Edited"
+                        } else {
+                            "Original"
+                        },
+                        d.lines[0].points.len()
+                    ),
+                    String::new(),
+                    if self.dry {
+                        "Simulation only. The GPU stays unchanged.".into()
+                    } else {
+                        "Unstable tuning can freeze your PC or cause data loss.".into()
+                    },
+                    "Ion will try to restore after 15 s unless you confirm.".into(),
+                    "A driver or system freeze can prevent restoration.".into(),
+                ]
+            }
+            Modal::Trial => vec![
+                if self.dry {
+                    "Simulation only. No settings were written.".into()
+                } else {
+                    "Revert now if you notice artifacts or instability.".into()
+                },
+                "Keeping applies only while Ion is running.".into(),
+                "Closing Ion ends the session.".into(),
+            ],
+            Modal::Quit => vec![
+                "Your unsaved changes will be lost.".into(),
+                "Choose Cancel to return and save a profile.".into(),
+            ],
+            Modal::Replace => vec![
+                "The selected profile will replace the current draft.".into(),
+                "You can undo this change. The GPU stays unchanged.".into(),
+            ],
+            Modal::Overwrite => vec![
+                "This replaces the saved settings in this slot.".into(),
+                "Saving a profile leaves the GPU unchanged.".into(),
+            ],
+        };
+        for (i, s) in msg.iter().enumerate() {
+            p.text(
+                r(x, y + 53. + i as f32 * 24., w, 24.),
+                s,
+                14.5,
+                false,
+                if i == 4 { SUN } else { DIM },
+                0,
+            )
+        }
+        self.btn(
+            p,
+            r(b.right() - 323., b.bottom() - 68., 120., 42.),
+            Id::Cancel,
+            if trial { "Revert" } else { "Cancel" },
+            "",
+            PILL,
+            true,
+            "Cancel",
+        );
+        let ok = match m {
+            Modal::Review => "Start trial",
+            Modal::Trial => "Keep",
+            Modal::Overwrite => "Overwrite",
+            Modal::Replace => "Load draft",
+            Modal::Quit => "Discard",
+        };
+        self.btn(
+            p,
+            r(b.right() - 190., b.bottom() - 68., 163., 42.),
+            Id::Ok,
+            ok,
+            "",
+            PRIMARY,
+            !trial || secs.is_some(),
+            ok,
+        );
+        if t < 1. {
+            p.fill(b, 22., 0x0b0d15, 1. - t)
+        }
+    }
+}
+impl App {
+    fn overview_panel(&self) -> R {
+        let w = self.width;
+        let h = self.height;
+        let size = (w - 108.).min(1176.);
+        let height = (h - 286.).clamp(398., 628.);
+        let top = (h - height + 83.) * 0.5;
+        r((w - size) / 2., top, size, height)
+    }
+    fn dashboard(&mut self, p: &Paint) {
+        let boxx = self.overview_panel();
+        let (w, top, size) = (self.width, boxx.y, boxx.w);
+        let name = self
+            .board
+            .as_ref()
+            .map_or("Graphics processor", |b| b.name.as_str());
+        p.text(r(0., top - 112., w, 52.), name, 31., true, INK, 1);
+        let subtitle = self.board.as_ref().map_or_else(
+            || self.problem.clone(),
+            |b| {
+                format!(
+                    "{} GB VRAM    ·    Driver {}",
+                    (self.sample.total as f32 / 1024.).round(),
+                    b.driver
+                )
+            },
+        );
+        p.text(r(0., top - 60., w, 26.), &subtitle, 15., false, 0xb8bbcd, 1);
+        p.panel(boxx);
+        let x = boxx.x + 34.;
+        let y = top + 25.;
+        let right = boxx.right() - 34.;
+        let idx = self.metric;
+        let c = if idx == 4 { ACC } else { COLORS[idx] };
+        let title = if idx == 4 { "GPU usage" } else { LABELS[idx] };
+        p.text(r(x, y, 200., 28.), title, 16., true, 0xc1c3d1, 0);
+        let v = self.sample.val[idx].map_or("—".into(), |v| v.to_string());
+        let fs = 49.;
+        p.text(r(x - 2., y + 26., 280., 65.), &v, fs, true, INK, 0);
+        let n = p.measure(&v, fs);
+        p.text(
+            r(x + n + 4., y + 43., 100., 42.),
+            gpu::UNITS[idx],
+            24.,
+            true,
+            c,
+            0,
+        );
+        let live = self.ready && self.sample.val[3].is_some();
+        let state = if self.dry {
+            "Rehearsal"
+        } else if self.session.is_some() {
+            "Session active"
+        } else if live {
+            "Live"
+        } else {
+            "Offline"
+        };
+        let color = if self.dry {
+            SUN
+        } else if live {
+            LIME
+        } else {
+            PINK
+        };
+        let tx = right - p.measure(state, 14.);
+        p.dot(tx - 13., y + 14., 7., color, 0.1);
+        p.dot(tx - 13., y + 14., 3.8, color, 1.);
+        p.text(
+            r(tx - 2., y, right - tx + 4., 28.),
+            state,
+            14.,
+            true,
+            color,
+            1,
+        );
+        let bottom = boxx.bottom() - 117.;
+        let chart = r(x, y + 105., right - x - 55., bottom - y - 156.);
+        let span = self
+            .history
+            .len()
+            .saturating_sub(1)
+            .clamp(crate::charts::START_SPAN, 60);
+        let nt = 4;
+        let peak = self.peaks[idx].max(if idx == 4 { 50 } else { 100 });
+        let tick = if peak == 50 && chart.h > 200. {
+            5
+        } else if chart.h > 200. && peak % 4 == 0 {
+            4
+        } else {
+            2
+        };
+        for i in 0..=tick {
+            let y = chart.bottom() - chart.h * i as f32 / tick as f32;
+            p.line(x, y, chart.right(), y, 0xb2b5d5, 0.115, 1.);
+            p.text(
+                r(chart.right() + 5., y - 13., 50., 26.),
+                &format!(
+                    "{}{}",
+                    peak * i / tick,
+                    if gpu::UNITS[idx] == "%" { "%" } else { "" }
+                ),
+                12.,
+                false,
+                DIM,
+                2,
+            )
+        }
+        for i in 0..=nt {
+            let elapsed = span - (span * i + nt / 2) / nt;
+            let t = chart.right() - chart.w * elapsed as f32 / span as f32;
+            let label = if i == nt {
+                "Now".into()
+            } else if i == 0 {
+                format!("{span}s ago")
+            } else {
+                format!("{elapsed}s")
+            };
+            p.text(
+                r(
+                    t - if i == 0 {
+                        0.
+                    } else if i == nt {
+                        60.
+                    } else {
+                        30.
+                    },
+                    chart.bottom() + 7.,
+                    60.,
+                    24.,
+                ),
+                &label,
+                12.5,
+                false,
+                DIM,
+                if i == 0 {
+                    0
+                } else if i == nt {
+                    2
+                } else {
+                    1
+                },
+            );
+        }
+        self.target(Id::Series, chart, "History", true);
+        let trace = crate::charts::Trace::new(&self.history, idx, chart, peak, 60, self.phase());
+        for run in &trace.runs {
+            p.area(run, chart.bottom(), chart.y, c);
+            p.trace(run, c, 2.4);
+        }
+        if let Some((x, y)) = trace.tip {
+            p.dot(x, y, 9., c, 0.14);
+            p.dot(x, y, 4.6, c, 1.);
+            p.dot(x, y, 2., INK, 1.);
+        }
+        if self.hot == Id::Series {
+            let distance = |x: f32| (self.mouse.0 - x).abs();
+            if let Some(&(i, v, (sx, sy))) = trace
+                .samples
+                .iter()
+                .min_by(|a, b| distance(a.2.0).total_cmp(&distance(b.2.0)))
+                && distance(sx) <= chart.w / span as f32 * 0.65
+            {
+                p.line(sx, chart.y, sx, chart.bottom(), c, 0.35, 1.);
+                p.dot(sx, sy, 4., c, 1.);
+                let b = r(
+                    (sx - 76.).clamp(x, chart.right() - 152.),
+                    if sy > chart.y + 52. {
+                        sy - 47.
+                    } else {
+                        sy + 13.
+                    },
+                    152.,
+                    32.,
+                );
+                p.fill(b, 16., 0x242734, 1.);
+                p.edge(b, 16., c, 0.6);
+                p.text(
+                    b,
+                    &format!("−{i}s  ·  {v} {}", gpu::UNITS[idx]),
+                    13.,
+                    true,
+                    INK,
+                    1,
+                )
+            }
+        }
+        p.line(x, bottom, right, bottom, INK, 0.12, 1.);
+        let cw = (size - 30.) / 7.;
+        for (j, (i, icon)) in [
+            (4, "pulse"),
+            (0, "clock"),
+            (1, "memory"),
+            (2, "bolt"),
+            (3, "therm"),
+            (5, "power"),
+            (6, "fan"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = boxx.x + 15. + cw * j as f32;
+            let b = r(bx + 3., bottom + 15., cw - 6., 86.);
+            let (k, d) = self.target(Id::Metric(i), b, LABELS[i], true);
+            let c = if i == 4 { ACC } else { COLORS[i] };
+            p.fill(b, 15., c, if idx == i { 0.09 } else { 0.05 * k + 0.05 * d });
+            if j > 0 {
+                p.line(bx, bottom + 31., bx, bottom + 86., INK, 0.09, 1.)
+            }
+            let mut name = LABELS[i];
+            if cw < 156. && i == 1 {
+                name = "Memory"
+            }
+            if cw < 156. && i == 2 {
+                name = "Voltage"
+            }
+            if cw < 133. && i == 3 {
+                name = "Temp"
+            }
+            let left = b.cx() - (p.measure(name, 13.5) + 25.) / 2.;
+            p.icon(left + 9., b.y + 25., icon, 18., c);
+            p.text(
+                r(left + 25., b.y + 11., cw - 24., 28.),
+                name,
+                13.5,
+                true,
+                DIM,
+                0,
+            );
+            let v = self.sample.val[i].map_or("—".into(), |n| n.to_string());
+            let u = gpu::UNITS[i];
+            let fs = if cw < 133. { 19. } else { 23. };
+            let n = p.measure(&v, fs);
+            let m = p.measure(u, 14.);
+            let a = b.cx() - (n + 5. + m) / 2.;
+            p.text(r(a, b.y + 37., n + 3., 36.), &v, fs, true, INK, 0);
+            p.text(r(a + n + 5., b.y + 44., m + 4., 28.), u, 14., true, DIM, 0)
+        }
+    }
+}
