@@ -1288,6 +1288,17 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            // A tray-only launch has no SIZE_MINIMIZED / SIZE_RESTORED pair.
+            #[cfg(feature = "d3d11")]
+            if !unsafe { IsIconic(handle).as_bool() } {
+                let mut rect = RECT::default();
+                if unsafe { GetClientRect(handle, &mut rect) }.is_ok() {
+                    self.state.renderer.borrow_mut().resize(size(
+                        DevicePixels(rect.right.max(1)),
+                        DevicePixels(rect.bottom.max(1)),
+                    ));
+                }
+            }
             self.draw_window(handle, false);
         }
         None

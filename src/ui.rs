@@ -1,5 +1,6 @@
 use crate::{
     app::*,
+    curve_tools::Tool,
     gpu::{self, LABELS},
     model::*,
     paint::*,
@@ -175,7 +176,12 @@ impl App {
                 && !hit.label.is_empty()
                 && !matches!(
                     self.hot,
-                    Id::Node(_) | Id::Plot | Id::Slider(_) | Id::Series | Id::Metric(_)
+                    Id::Node(_)
+                        | Id::Endpoint(_)
+                        | Id::Plot
+                        | Id::Slider(_)
+                        | Id::Series
+                        | Id::Metric(_)
                 )
             {
                 let bw = hit.label.chars().count() as f32 * 7. + 30.;
@@ -300,7 +306,7 @@ impl App {
                 ink = ACC
             }
             _ => {
-                let close = id == Id::Close;
+                let close = id == Id::ToTray;
                 p.fill(
                     b,
                     rad,
@@ -326,7 +332,7 @@ impl App {
         let is_nav = matches!(id, Id::Nav(_));
         let sz = match id {
             Id::Cog => 20.,
-            Id::Min | Id::Max | Id::Close => 16.,
+            Id::Min | Id::Max | Id::ToTray => 16.,
             _ => 18.,
         };
         let gap = if matches!(id, Id::Tab(_)) { 8. } else { 7. };
@@ -403,7 +409,7 @@ impl App {
                 if self.maximized { "restore" } else { "max" },
                 "Maximize or restore",
             ),
-            (Id::Close, "close", "Close"),
+            (Id::ToTray, "close", "Hide in system tray"),
         ]
         .into_iter()
         .enumerate()
@@ -495,7 +501,17 @@ impl App {
         if !self.expanded {
             self.controls(p, r(w - 24. - side, top, side, b.h))
         }
-        self.footer(p, r(24., h - 89., w - 48., 69.))
+        self.footer(p, r(24., h - 89., w - 48., 69.));
+        if let Some(tool) = self.curve_tool {
+            self.hits.retain(|hit| match tool {
+                Tool::Menu => matches!(
+                    hit.id,
+                    Id::CurveMenu | Id::Shape | Id::MovePlateau | Id::Flat
+                ),
+                Tool::Pick => matches!(hit.id, Id::Endpoint(_) | Id::CancelCurve),
+                _ => matches!(hit.id, Id::ToolStep(_) | Id::UseCurve | Id::CancelCurve),
+            });
+        }
     }
     fn controls(&mut self, p: &Paint, b: R) {
         p.panel(b);
@@ -537,7 +553,7 @@ impl App {
                     },
                 );
             }
-        } else {
+        } else if self.b().caps.fan {
             self.selection(
                 p,
                 3,
@@ -563,6 +579,9 @@ impl App {
                     desc,
                 );
             }
+        } else {
+            p.icon(rail.x + 24., rail.cy(), "lock", 16., DIM);
+            p.text(rail.inset(4.), "Fan monitoring", 14., true, DIM, 1);
         }
         let fields: &[usize] = if !core {
             if mode == 1 { &[FAN] } else { &[] }
@@ -571,7 +590,11 @@ impl App {
         } else {
             &[CORE, MEM]
         };
-        let dy = ((b.h - 213.) / 3.).clamp(73., 105.);
+        let dy = if core && self.limits {
+            ((b.h - 213.) / 3.).clamp(73., 105.)
+        } else {
+            105.
+        };
         for (k, &i) in fields.iter().enumerate() {
             let cy = b.y + 84. + k as f32 * dy;
             p.text(
@@ -582,9 +605,21 @@ impl App {
                 0xe6e6f0,
                 0,
             );
-            let enabled = active && self.b().bounds[i].0 != self.b().bounds[i].1;
-            self.field(p, r(right - 103., cy, 103., 28.), i, enabled);
-            self.slider(p, r(x + 11., cy + 50., width - 22., 4.), i, enabled);
+            let supported = self.b().caps.control(i);
+            if !supported || self.b().bounds[i].0 == self.b().bounds[i].1 {
+                p.text(
+                    r(right - 103., cy, 103., 28.),
+                    "Unavailable",
+                    13.,
+                    false,
+                    DIM,
+                    2,
+                );
+                p.line(x, cy + 46., right, cy + 46., INK, 0.09, 1.);
+                continue;
+            }
+            self.field(p, r(right - 103., cy, 103., 28.), i, active);
+            self.slider(p, r(x + 11., cy + 46., width - 22., 4.), i, active);
         }
         let split = b.y + 77. + fields.len() as f32 * dy;
         if !fields.is_empty() {
@@ -615,9 +650,44 @@ impl App {
                     0,
                 );
             }
+        } else if (core && !self.b().caps.curve) || (!core && !self.b().caps.fan) {
+            p.text(
+                r(x, split + 20., width, 26.),
+                "Live readings",
+                15.,
+                true,
+                INK,
+                0,
+            );
+            let channels = if core { [0, 1, 2] } else { [3, 6, 7] };
+            for (i, channel) in channels.into_iter().enumerate() {
+                let row = r(x, split + 57. + i as f32 * 32., width, 27.);
+                let value = self.sample.val[channel]
+                    .filter(|_| self.ready)
+                    .map_or_else(|| "—".into(), |v| format!("{v} {}", gpu::UNITS[channel]));
+                p.text(row, LABELS[channel], 14., false, DIM, 0);
+                p.text(row, &value, 14., true, INK, 2);
+            }
         } else {
-            let vx = self.val(X);
-            let (name, rows) = if core {
+            let vx = self
+                .curve_preview
+                .as_ref()
+                .map_or_else(|| self.val(X), |p| p.comparison.0);
+            let (name, rows) = if let Some(preview) = &self.curve_preview {
+                let (mv, old, new) = preview.comparison;
+                (
+                    if old == new {
+                        format!("At {mv} mV")
+                    } else {
+                        format!("Largest change · {mv} mV")
+                    },
+                    [
+                        ("Before", format!("{old} MHz")),
+                        ("Preview", format!("{new} MHz")),
+                        ("Change", format!("{:+} MHz", new - old)),
+                    ],
+                )
+            } else if core {
                 let current = self
                     .current
                     .as_ref()
@@ -648,7 +718,21 @@ impl App {
                         ("Temperature", live(3)),
                         ("Current speed", live(6)),
                         (
-                            "Draft target",
+                            if mode == 0 {
+                                "Control"
+                            } else if self
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.until.is_some() || s.kept)
+                            {
+                                if self.dry {
+                                    "Simulated target"
+                                } else {
+                                    "Applied target"
+                                }
+                            } else {
+                                "Draft target"
+                            },
                             if mode == 0 {
                                 "Firmware".into()
                             } else {
@@ -676,27 +760,44 @@ impl App {
                 p.text(row, &format!("{mhz} MHz"), 14., true, 0x53edc6, 2);
             }
             if !core {
-                let help = [
+                let help = if mode == 0 {
                     [
-                        "The GPU manages fan speed.",
-                        "Select Curve to use your points.",
-                    ],
+                        "Firmware manages the fans.",
+                        "Choose Fixed or Curve to adjust.",
+                    ]
+                } else if self.session.is_some() {
+                    if self.dry {
+                        ["Rehearsal only.", "Fan speed stays unchanged."]
+                    } else {
+                        [
+                            "Fans ramp up or down gradually.",
+                            "Heat protection can raise the target.",
+                        ]
+                    }
+                } else if self.dry {
                     [
-                        "Ion raises the speed as needed",
-                        "to protect the GPU from heat.",
-                    ],
+                        "Rehearse to preview the trial.",
+                        "Fan speed stays unchanged.",
+                    ]
+                } else if self.blocked {
                     [
-                        "Ion follows your curve and raises",
-                        "speed as needed for cooling.",
-                    ],
-                ][mode];
+                        "Close other tuners before Apply.",
+                        "Your fan target is still a draft.",
+                    ]
+                } else {
+                    [
+                        "Select Apply to test for 15 seconds.",
+                        "Choose Keep to stay in this mode.",
+                    ]
+                };
                 for (i, t) in help.iter().enumerate() {
+                    let highlight = mode != 0 && i == 0 && self.session.is_none();
                     p.text(
-                        r(x, split + 177. + i as f32 * 22., width, 24.),
+                        r(x, split + 172. + i as f32 * 22., width, 24.),
                         t,
                         13.,
-                        false,
-                        DIM,
+                        highlight,
+                        if highlight { ACC } else { DIM },
                         0,
                     );
                 }
@@ -762,14 +863,13 @@ impl App {
         )
     }
     fn slider(&mut self, p: &Paint, b: R, i: usize, enabled: bool) {
-        let (lo, hi) = self.b().bounds[i];
-        let t = (self.val(i) - lo) as f32 / (hi - lo).max(1) as f32;
-        let x = b.x + b.w * t;
+        let scale = self.scale(i);
+        let x = scale.x(b, self.val(i));
         let y = b.y;
         self.tracks[i] = b;
         let (k, d) = self.target(
             Id::Slider(i),
-            r(x - 22., y - 19., 44., 38.),
+            r(b.x - 13., y - 13., b.w + 26., 26.),
             NAMES[i],
             enabled,
         );
@@ -778,9 +878,38 @@ impl App {
         if x > b.x {
             p.fill(r(b.x, y - 2., x - b.x, 4.), 2., color, 0.84)
         }
-        if lo < 0 && hi > 0 {
-            let z = b.x + b.w * (-lo) as f32 / (hi - lo) as f32;
-            p.line(z, y - 4., z, y + 4., INK, 0.48, 1.)
+        if scale.step == 5 {
+            let z = scale.x(b, scale.default);
+            let at_default = self.val(i) == scale.default;
+            let label = if i == FAN {
+                format!("Default {}%", scale.default)
+            } else {
+                format!("Default {} MHz", scale.default)
+            };
+            let width = p.text_width(&label, 11.5, true) + 18.;
+            let tag = r(
+                (z - width / 2.).clamp(b.x - 10., b.right() + 10. - width),
+                y + 13.,
+                width,
+                20.,
+            );
+            let (hot, _) = self.target(
+                Id::SliderDefault(i),
+                tag,
+                "Reset this slider to its default",
+                enabled,
+            );
+            let tint = if !enabled {
+                FAINT
+            } else if at_default {
+                ACC
+            } else {
+                mix(DIM, INK, hot)
+            };
+            // Keep the tick visible above and below the handle, even at zero.
+            p.fill(r(z - 1., y - 10., 2., 20.), 1., tint, 1.);
+            p.fill(tag, 10., tint, 0.07 + hot * 0.09);
+            p.text(tag, &label, 11.5, true, tint, 1);
         }
         let w = 26. + 2. * k - 1.5 * d;
         let thumb = r(x - w / 2., y - 6., w, 12.);
@@ -827,14 +956,18 @@ impl App {
             p,
             r(x + 297., y - 19., 93., 38.),
             Id::Save,
-            "Save",
-            "save",
+            if !self.dirty() && !live {
+                "Capture"
+            } else {
+                "Save"
+            },
+            if !self.dirty() && !live { "" } else { "save" },
             PILL,
             !self.locked,
             if self.locked {
                 "Unlock profiles before saving"
             } else {
-                "Save profile  ·  Ctrl+S"
+                "Save this GPU profile  ·  Ctrl+S"
             },
         );
         self.btn(
@@ -856,7 +989,7 @@ impl App {
         } else if self.dirty() {
             "Draft changes"
         } else if self.blocked && !self.dry {
-            "Afterburner open"
+            "Tuner conflict"
         } else {
             "In sync"
         };
@@ -916,7 +1049,11 @@ impl App {
             p.edge(menu, 18., 0x424654, 1.);
             let saved = self.slots[self.slot];
             let core = self.tab == 0;
-            let stock = !core || self.b().stock.is_some();
+            let stock = if core {
+                self.b().stock.is_some()
+            } else {
+                self.b().caps.fan
+            };
             let profile = format!(
                 "{} {}",
                 if saved {
@@ -947,7 +1084,9 @@ impl App {
                         "Automatic fan"
                     },
                     stock,
-                    if !stock {
+                    if !stock && !core {
+                        self.b().caps.fan_reason
+                    } else if !stock {
                         "No verified driver stock curve"
                     } else if core {
                         "Reset only the voltage curve and core offset"
@@ -974,8 +1113,194 @@ impl App {
     }
 }
 impl App {
+    fn curve_bar(&mut self, p: &Paint, x: f32, right: f32, y: f32, tool: Tool) {
+        let cy = y + 34.;
+        let cancel = r(right - 180., cy - 17., 76., 34.);
+        if tool == Tool::Pick {
+            p.text(
+                r(x, cy - 17., right - x - 100., 34.),
+                &format!(
+                    "From {} mV   ·   Click another node to smooth between",
+                    self.val(X)
+                ),
+                14.,
+                true,
+                ACC,
+                0,
+            );
+            self.btn(
+                p,
+                r(right - 80., cy - 17., 80., 34.),
+                Id::CancelCurve,
+                "Cancel",
+                "",
+                PILL,
+                true,
+                "Close without changes  ·  Esc",
+            );
+            return;
+        }
+        let end = cancel.x - 16.;
+        let preview = self.curve_preview.as_ref().unwrap();
+        let can_use = preview.blocked.is_none() && preview.edit.d != self.e().d;
+        let msg = preview.blocked.clone();
+        if let Tool::Plateau { mv } = tool {
+            let index = self.b().plateau(&self.e().d).unwrap();
+            let (old, f) = self.line().points[index];
+            p.text(r(x, y + 4., 148., 26.), "Move plateau", 14., true, INK, 0);
+            p.text(
+                r(x, y + 27., 145., 24.),
+                &format!("Keep {} MHz", f + self.val(CORE)),
+                13.,
+                true,
+                ACC,
+                0,
+            );
+            let l = x + 138.;
+            for (dir, pos, icon, tip) in [
+                (-1, l, "minus", "Previous voltage step"),
+                (1, end - 32., "plus", "Next voltage step"),
+            ] {
+                let enabled = self.b().plateau_step(&self.e().d, mv, dir).is_some();
+                self.btn(
+                    p,
+                    r(pos, cy - 22., 32., 32.),
+                    Id::ToolStep(dir),
+                    "",
+                    icon,
+                    PILL,
+                    enabled,
+                    tip,
+                );
+            }
+            p.text(
+                r(l + 33., cy - 23., end - l - 66., 33.),
+                &format!("{old} → {mv} mV"),
+                14.,
+                true,
+                INK,
+                1,
+            );
+        }
+        if let Some(info) = msg {
+            p.text(
+                r(x, y + 45., right - x, 21.),
+                &info,
+                12.,
+                false,
+                0xffb787,
+                0,
+            );
+        }
+        self.btn(
+            p,
+            cancel,
+            Id::CancelCurve,
+            "Cancel",
+            "",
+            QUIET,
+            true,
+            "Close without changes  ·  Esc",
+        );
+        self.btn(
+            p,
+            r(right - 101., cy - 17., 101., 34.),
+            Id::UseCurve,
+            "Use draft",
+            "",
+            if can_use { SELECT } else { PILL },
+            can_use,
+            "Accept this edit only  ·  Apply remains separate",
+        );
+    }
+
+    fn curve_dropdown(&mut self, p: &Paint, right: f32, y: f32) {
+        let menu = r(right - 211., y - 130., 211., 136.);
+        p.fill(menu.inset(-4.), 22., 0x060711, 0.46);
+        p.fill(menu, 18., 0x1b1d29, 1.);
+        p.edge(menu, 18., 0x424654, 1.);
+        let plateau = self.b().plateau(&self.e().d).is_some();
+        for (i, (id, label, icon, enabled, tip)) in [
+            (
+                Id::Shape,
+                "Smooth between",
+                "curve",
+                true,
+                "Pick a second node  ·  Shortcut: Shift-click",
+            ),
+            (
+                Id::MovePlateau,
+                "Move plateau",
+                "sliders",
+                plateau,
+                if plateau {
+                    "Shift the start of the flat section at the same MHz"
+                } else {
+                    "Use Flatten right to create a plateau first"
+                },
+            ),
+            (
+                Id::Flat,
+                "Flatten right",
+                "flat",
+                self.sel() + 1 < self.line().points.len(),
+                "Hold this frequency at higher voltages",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = r(menu.x + 8., menu.y + 8. + 41. * i as f32, menu.w - 16., 38.);
+            self.btn(p, row, id, "", "", QUIET, enabled, tip);
+            let c = if !enabled {
+                0x7d8090
+            } else if self.hot == id || self.focus == id {
+                ACC
+            } else {
+                INK
+            };
+            p.icon(row.x + 21., row.cy(), icon, 17., c);
+            p.text(
+                r(row.x + 41., row.y, row.w - 46., row.h),
+                label,
+                14.,
+                true,
+                c,
+                0,
+            );
+        }
+    }
+
+    fn curve_unavailable(&self, p: &Paint, b: R) {
+        let caps = &self.b().caps;
+        let (title, icon, reason) = if self.tab == 0 {
+            ("Voltage curve unavailable", "curve", caps.curve_reason)
+        } else {
+            ("Fan control unavailable", "fan", caps.fan_reason)
+        };
+        let mid = b.cy() + 23.;
+        p.dot(b.cx(), mid - 72., 26., ACC, 0.08);
+        p.icon(b.cx(), mid - 72., icon, 24., ACC);
+        let row = |y| r(b.x + 16., mid + y, b.w - 32., 28.);
+        p.text(row(-34.), title, 19., true, INK, 1);
+        p.text(row(0.), reason, 14., false, DIM, 1);
+        let available = [
+            ("V/F curve", caps.curve),
+            ("Clocks", caps.core || caps.memory),
+            ("Limits", caps.power || caps.boost),
+            ("Fan curve", caps.fan),
+        ]
+        .into_iter()
+        .filter_map(|(label, supported)| supported.then_some(label))
+        .collect::<Vec<_>>();
+        if !available.is_empty() {
+            p.text(row(53.), "Available on this GPU", 13., false, DIM, 1);
+            p.text(row(78.), &available.join("    ·    "), 14., true, ACC, 1);
+        }
+    }
     fn chart(&mut self, p: &Paint, b: R) {
         let core = self.tab == 0;
+        let available = self.b().caps.graph(self.tab);
         let wide = b.w > 695.;
         let x = b.x + 20.;
         let right = b.right() - 18.;
@@ -1019,7 +1344,7 @@ impl App {
                 s,
             )
         }
-        if core {
+        if core && available {
             let x = right - 257.;
             if x > rail.right() + 48. {
                 p.text(r(x - 46., y - 14., 37., 28.), "Step", 12.5, true, DIM, 2);
@@ -1063,7 +1388,7 @@ impl App {
                 Id::Expand,
                 if self.expanded { "shrink" } else { "expand" },
                 "Toggle full editor",
-                true,
+                available || self.expanded,
             ),
         ]
         .into_iter()
@@ -1080,10 +1405,16 @@ impl App {
                 tip,
             )
         }
+        if !available {
+            self.curve_unavailable(p, b);
+            return;
+        }
         let plot = r(b.x + 66., b.y + 94., b.w - 103., b.h - 202.);
         let (x0, x1) = if core {
-            let span = 800. / self.zoom;
-            let a = (self.center - span / 2.).clamp(450., 1250. - span);
+            let lo = self.b().base[0].0.min(450) as f32;
+            let hi = self.b().base.last().unwrap().0.max(1250) as f32;
+            let span = (hi - lo) / self.zoom;
+            let a = (self.center - span / 2.).clamp(lo, hi - span);
             (a, a + span)
         } else {
             (30., 90.)
@@ -1093,7 +1424,13 @@ impl App {
             x0,
             x1,
             y0: 0.,
-            y1: if core { 3600. } else { 100. },
+            y1: if !core {
+                100.
+            } else if self.b().base.last().is_some_and(|p| p.1 > 3600) {
+                4200.
+            } else {
+                3600.
+            },
         };
         let g = self.graph;
         let unit = if core { "MHz" } else { "Fan %" };
@@ -1105,7 +1442,7 @@ impl App {
             DIM,
             2,
         );
-        let ticks = if core { 6 } else { 5 };
+        let ticks = if core { g.y1 as i32 / 600 } else { 5 };
         for i in 0..=ticks {
             let v = (g.y1 * i as f32 / ticks as f32) as i32;
             let yy = g.py(v);
@@ -1129,10 +1466,12 @@ impl App {
         }
         let step = if !core {
             10
-        } else if self.zoom < 1.5 {
+        } else if x1 - x0 > 525. {
             100
-        } else if self.zoom < 3. {
+        } else if x1 - x0 > 260. {
             50
+        } else if x1 - x0 < 110. {
+            10
         } else {
             25
         };
@@ -1178,7 +1517,10 @@ impl App {
                 .as_deref()
                 .filter(|_| self.ready)
                 .unwrap_or(&self.b().base);
-            reference = if self.ready && self.current.is_some() {
+            let preview = self.curve_preview.as_ref();
+            reference = if preview.is_some() {
+                "Before edit"
+            } else if self.ready && self.current.is_some() {
                 "Current curve"
             } else {
                 "Opening curve"
@@ -1186,8 +1528,10 @@ impl App {
             for &(x, y) in source {
                 let xx = g.px(x);
                 if xx >= plot.x && xx <= plot.right() {
-                    line.push((xx, g.py(self.b().freq(&self.e().d, x))));
-                    base.push((xx, g.py(y)));
+                    let now = self.b().freq(&self.e().d, x);
+                    let draft = preview.map_or(now, |pr| self.b().freq(&pr.edit.d, x));
+                    line.push((xx, g.py(draft)));
+                    base.push((xx, g.py(if preview.is_some() { now } else { y })));
                 }
             }
         } else {
@@ -1294,22 +1638,25 @@ impl App {
         } else {
             p.trace(&line, LIME, 2.5);
         }
-        let mut sel = self.sel();
-        if let Id::Node(i) = self.hot
+        let displayed = self.curve_preview.as_ref().map_or(self.e(), |v| &v.edit);
+        let selected = displayed.selected[self.tab];
+        let mut sel = selected;
+        if let Id::Node(i) | Id::Endpoint(i) = self.hot
             && i < self.line().points.len()
             && self.down == Id::None
         {
             sel = i
         }
         let mut nodes = vec![];
-        for (i, &(x, y)) in self.line().points.iter().enumerate() {
+        for (i, &(x, y)) in displayed.d.lines[self.tab].points.iter().enumerate() {
             let y = y + if core { self.e().d.v[CORE] } else { 0 };
             let xx = g.px(x);
             let yy = g.py(y);
             if xx < plot.x - 0.5 || xx > plot.right() + 0.5 {
                 continue;
             }
-            nodes.push((i, x, y, xx, yy))
+            let sample = core && displayed.samples.contains(&x);
+            nodes.push((i, x, y, xx, yy, sample))
         }
         let hover = matches!(self.hot, Id::Plot) && self.down == Id::None;
         let label = if hover {
@@ -1325,11 +1672,11 @@ impl App {
                 x.clamp(30, 85)
             };
             let y = y.clamp(if core { 100 } else { self.b().bounds[FAN].0 }, g.y1 as i32);
-            Some((0, x, y, g.px(x), g.py(y)))
+            Some((0, x, y, g.px(x), g.py(y), false))
         } else {
             nodes.iter().find(|a| a.0 == sel).copied()
         };
-        if let Some((_, vx, vy, sx, sy)) = label {
+        if let Some((_, vx, vy, sx, sy, _)) = label {
             let c = if hover { DIM } else { hue(sx) };
             let mut a = sy;
             while a < plot.bottom() {
@@ -1393,28 +1740,37 @@ impl App {
                 1,
             )
         }
-        for (i, x, y, xx, yy) in nodes {
+        for (i, x, y, xx, yy, sample) in nodes {
             let label = if core {
                 format!("{x} mV, {y} MHz")
             } else {
                 format!("{x} degrees, {y}%")
             };
-            let (k, _) = self.target(Id::Node(i), r(xx - 11., yy - 11., 22., 22.), &label, active);
+            let id = if self.curve_tool == Some(Tool::Pick) {
+                Id::Endpoint(i)
+            } else {
+                Id::Node(i)
+            };
+            let (k, _) = self.target(id, r(xx - 11., yy - 11., 22., 22.), &label, active);
             let c = hue(xx);
-            if i == self.sel() {
+            let pinned = i == selected;
+            if sample && !pinned && self.hot != id && self.zoom < 2. {
+                continue;
+            }
+            if pinned {
                 p.ring(xx, yy, 10., c, 0.85, 1.4);
                 p.dot(xx, yy, 9., 0x171622, 1.)
             }
-            p.thumb(
-                xx,
-                yy,
-                c,
-                if i == self.sel() { 5.9 } else { 4.3 + k * 1.2 },
-                k,
-            );
+            p.thumb(xx, yy, c, if pinned { 5.9 } else { 4.3 + k * 1.2 }, k);
         }
         let y = b.bottom() - 68.;
         p.line(x, y, right, y, INK, 0.10, 1.);
+        if let Some(tool) = self.curve_tool
+            && tool != Tool::Menu
+        {
+            self.curve_bar(p, x, right, y, tool);
+            return;
+        }
         let fx = if wide { 116. } else { 101. };
         for (i, id) in [X, Y].into_iter().enumerate() {
             self.field(
@@ -1445,16 +1801,20 @@ impl App {
             "Remove point  ·  Del",
         );
         if core {
+            let open = self.curve_tool == Some(Tool::Menu);
             self.btn(
                 p,
-                r(right - 130., y + 16., 130., 36.),
-                Id::Flat,
-                "Flatten right",
-                "flat",
-                PILL,
-                active && self.sel() + 1 < self.line().points.len(),
-                "Hold this frequency at higher voltages",
-            )
+                r(right - 144., y + 16., 144., 36.),
+                Id::CurveMenu,
+                "Curve tools  ▾",
+                "curve",
+                if open { SELECT } else { PILL },
+                active,
+                "Smooth between two nodes, move the plateau or flatten right",
+            );
+            if open {
+                self.curve_dropdown(p, right, y)
+            }
         } else if self.expanded {
             self.btn(
                 p,
@@ -1580,6 +1940,29 @@ impl App {
             )
         }
     }
+    fn gpu_identity(&self) -> Option<(&str, &str)> {
+        self.board
+            .as_ref()
+            .map(|b| (b.name.as_str(), b.driver.as_str()))
+            .or_else(|| {
+                self.adapter
+                    .as_ref()
+                    .map(|(name, driver)| (name.as_str(), driver.as_str()))
+            })
+    }
+    pub fn gpu_report(&self) -> String {
+        let (name, driver) = self
+            .gpu_identity()
+            .unwrap_or(("Unavailable", "Unavailable"));
+        let state = self
+            .board
+            .as_ref()
+            .map_or_else(|| self.problem.clone(), |b| b.support_summary());
+        format!(
+            "Ion {} · {name} · Driver {driver}\n{state}",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
     fn system(&mut self, p: &Paint) {
         self.title(p, "System information");
         let w = (self.width - 64.) / 2.;
@@ -1602,6 +1985,18 @@ impl App {
                 INK,
                 0,
             );
+            if i == 0 {
+                self.btn(
+                    p,
+                    r(b.right() - 196., b.y + 18., 172., 34.),
+                    Id::CopySupport,
+                    "Copy GPU support",
+                    "",
+                    PILL,
+                    true,
+                    "Copy model, driver and available controls without device IDs",
+                );
+            }
             let labels = if i == 0 {
                 ["GPU", "Display driver", "Video memory", "Renderer"]
             } else {
@@ -1613,14 +2008,17 @@ impl App {
                 ]
             };
             let values = if i == 0 {
+                let (name, driver) = self
+                    .gpu_identity()
+                    .unwrap_or(("Unavailable", "Unavailable"));
                 [
-                    self.board
-                        .as_ref()
-                        .map_or("Unavailable".into(), |b| b.name.clone()),
-                    self.board
-                        .as_ref()
-                        .map_or("Unavailable".into(), |b| b.driver.clone()),
-                    format!("{} MiB", self.sample.total),
+                    name.into(),
+                    driver.into(),
+                    if self.sample.total > 0 {
+                        format!("{} MiB", self.sample.total)
+                    } else {
+                        "Unavailable".into()
+                    },
                     format!("GPUI  ·  {}", p.adapter),
                 ]
             } else {
@@ -1661,7 +2059,7 @@ impl App {
         let update = self.updates.view.lock().unwrap().clone();
         for (i, name) in [
             "Start with Windows",
-            "Start minimized",
+            "Start in system tray",
             "Check for updates daily",
             "Reduce motion",
         ]
@@ -1748,6 +2146,16 @@ impl App {
                 "Check GitHub for a new version"
             },
         );
+        self.btn(
+            p,
+            r(b.right() - 133., 579., 110., 38.),
+            Id::Close,
+            "Exit Ion",
+            "",
+            PILL,
+            !update.phase.busy(),
+            "Quit Ion and end any active tuning session",
+        );
         let mut line = String::new();
         let mut y = 627.;
         for word in status.split_whitespace() {
@@ -1790,11 +2198,6 @@ impl App {
                 "follows GPU temperature. Both have safety floors.",
             ),
             (
-                "Profiles",
-                "Saving or loading only changes a draft. Ion never",
-                "reapplies tuning automatically at startup.",
-            ),
-            (
                 "Recovery limits",
                 "A driver or PC freeze can prevent recovery.",
                 "A successful trial does not prove stability.",
@@ -1803,13 +2206,13 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            let y = 192. + i as f32 * ((b.h - 67.) / 5.).min(108.);
+            let y = 192. + i as f32 * ((b.h - 180.) / 4.).min(100.);
             p.text(
                 r(x, y, w - 46., 26.),
                 title,
                 15.,
                 true,
-                if i == 4 { SUN } else { ACC },
+                if i == 3 { SUN } else { ACC },
                 0,
             );
             for (j, s) in [a, z].into_iter().enumerate() {
@@ -1823,11 +2226,65 @@ impl App {
                 )
             }
         }
+        let y = b.bottom() - 114.;
+        p.line(x, y, b.right() - 23., y, INK, 0.09, 1.);
+        let title = if let Some(i) = self.startup_slot {
+            format!("Sign-in   ·   Profile {}", i + 1)
+        } else if let Some(permit) = &self.eligible {
+            format!("Sign-in   ·   Profile {}", permit.slot + 1)
+        } else {
+            "Sign-in tuning".to_string()
+        };
+        p.text(r(x, y + 12., w - 203., 36.), &title, 16., true, INK, 0);
+        let on = self.startup_slot.is_some();
+        let clean_start = self.board.as_ref().is_some_and(|b| b.clean_start());
+        let label = if on { "Turn off" } else { "Enable…" };
+        self.btn(
+            p,
+            r(b.right() - 134., y + 12., 111., 36.),
+            Id::StartupProfile,
+            label,
+            "",
+            if on { SELECT } else { PILL },
+            !self.dry
+                && (on || (clean_start || !self.startup_note.is_empty()) && self.session.is_none()),
+            "Use a confirmed profile at Windows sign-in",
+        );
+        let (a, z) = if !self.startup_note.is_empty() {
+            (self.startup_note.as_str(), "")
+        } else if on {
+            (
+                "Requires stock settings at launch.",
+                "Close other tuners and disable their startup tasks.",
+            )
+        } else if !clean_start {
+            (
+                "Sign-in tuning requires verified stock settings.",
+                "Ion could not confirm them at launch.",
+            )
+        } else if !self.prefs.0[0] {
+            (
+                "Enable Start with Windows to use this option.",
+                "Sign-in tuning is optional.",
+            )
+        } else if self.eligible.is_some() {
+            (
+                "Trial and restore verified.",
+                "Enable to use this exact profile at sign-in.",
+            )
+        } else {
+            (
+                "From stock, apply a saved profile and choose Keep.",
+                "End the session to verify recovery and unlock sign-in.",
+            )
+        };
+        p.text(r(x, y + 54., w - 46., 22.), a, 13., false, DIM, 0);
+        p.text(r(x, y + 76., w - 46., 22.), z, 13., false, DIM, 0);
     }
     fn dialog(&mut self, p: &Paint, m: Modal) {
         let t = eased(self.panel_alpha);
         let trial = m == Modal::Trial;
-        let review = m == Modal::Review;
+        let review = matches!(m, Modal::Review | Modal::Startup);
         let h = if review { 345. } else { 245. };
         let b = r((self.width - 514.) * 0.5, (self.height - h) * 0.5, 514., h);
         p.fill(r(0., 0., self.width, self.height), 0., 0x020308, 0.68 * t);
@@ -1838,6 +2295,10 @@ impl App {
                 .ceil() as u32
         });
         let title = match m {
+            Modal::Startup => format!(
+                "Apply profile {} at sign-in?",
+                self.eligible.as_ref().map_or(0, |p| p.slot + 1)
+            ),
             Modal::Quit => "Discard this draft?".to_string(),
             Modal::Replace => "Replace this draft?".into(),
             Modal::Overwrite => format!("Overwrite profile {}?", self.slot + 1),
@@ -1857,29 +2318,68 @@ impl App {
         let y = b.y + 20.;
         p.text(r(x, y, w, 40.), &title, 22., true, INK, 0);
         let msg = match m {
+            Modal::Startup => vec![
+                "Ion will apply this profile 10 seconds after launch".into(),
+                "at Windows sign-in without asking you to press Keep.".into(),
+                "Turn off startup tuning in other apps first.".into(),
+                String::new(),
+                "A confirmed trial cannot guarantee stability.".into(),
+                "An interrupted session blocks the next automatic trial.".into(),
+                "Turn this off in Settings to return to monitoring only.".into(),
+            ],
             Modal::Review => {
                 let d = &self.e().d;
+                let caps = &self.b().caps;
+                let mut clocks = Vec::new();
+                if caps.core {
+                    clocks.push(format!("Core {:+} MHz", d.v[CORE]));
+                }
+                if caps.memory {
+                    clocks.push(format!("Memory {:+} MHz", d.v[MEM]));
+                }
+                if caps.boost {
+                    clocks.push(format!("Boost {}%", d.v[VOLT]));
+                }
+                let mut limits = vec![format!("Cutoff {} °C", d.v[TEMP])];
+                if caps.power {
+                    limits.push(format!("Power {}%", d.v[POWER]));
+                }
+                if caps.fan {
+                    limits.push(match d.mode {
+                        1 => format!("Fans fixed at {}%", d.v[FAN]),
+                        2 => "Fans on curve".into(),
+                        _ => "Fans on Auto".into(),
+                    });
+                }
                 vec![
-                    format!(
-                        "Core {:+} MHz     Memory {:+} MHz     Boost {}%",
-                        d.v[0], d.v[1], d.v[4]
-                    ),
-                    format!(
-                        "Power {}%     Cutoff {} °C     Fans {}",
-                        d.v[2],
-                        d.v[3],
-                        ["Auto", "Fixed", "Curve"][d.mode]
-                    ),
-                    format!(
-                        "V/F curve   ·   {}    ·    {} handles",
-                        if d.lines[0] != self.b().initial.lines[0] {
-                            "Edited"
-                        } else {
-                            "Original"
-                        },
-                        d.lines[0].points.len()
-                    ),
-                    String::new(),
+                    if clocks.is_empty() {
+                        "Clock offsets unchanged".into()
+                    } else {
+                        clocks.join("     ")
+                    },
+                    limits.join("     "),
+                    if !caps.curve {
+                        "V/F curve unavailable".into()
+                    } else {
+                        format!(
+                            "V/F curve   ·   {}    ·    {} handles",
+                            if d.lines[0] != self.b().initial.lines[0] {
+                                "Edited"
+                            } else if d.stock {
+                                "Stock"
+                            } else if d.source.is_some() {
+                                "Captured"
+                            } else {
+                                "Original"
+                            },
+                            d.lines[0].points.len()
+                        )
+                    },
+                    if !self.dry && crate::elevation::needed() {
+                        "Windows will ask for permission for this trial.".into()
+                    } else {
+                        String::new()
+                    },
                     if self.dry {
                         "Simulation only. The GPU stays unchanged.".into()
                     } else {
@@ -1896,7 +2396,7 @@ impl App {
                     "Revert now if you notice artifacts or instability.".into()
                 },
                 "Keeping applies only while Ion is running.".into(),
-                "Closing Ion ends the session.".into(),
+                "Exit Ion ends the session. Hiding keeps it active.".into(),
             ],
             Modal::Quit => vec![
                 "Your unsaved changes will be lost.".into(),
@@ -1932,6 +2432,8 @@ impl App {
             "Cancel",
         );
         let ok = match m {
+            Modal::Startup => "Enable at sign-in",
+            Modal::Review if !self.dry && crate::elevation::needed() => "Approve & test",
             Modal::Review => "Start trial",
             Modal::Trial => "Keep",
             Modal::Overwrite => "Overwrite",
@@ -1965,19 +2467,20 @@ impl App {
     fn dashboard(&mut self, p: &Paint) {
         let boxx = self.overview_panel();
         let (w, top, size) = (self.width, boxx.y, boxx.w);
-        let name = self
-            .board
-            .as_ref()
-            .map_or("Graphics processor", |b| b.name.as_str());
+        let identity = self.gpu_identity();
+        let name = identity.map_or("Graphics processor", |(name, _)| name);
         p.text(r(0., top - 112., w, 52.), name, 31., true, INK, 1);
-        let subtitle = self.board.as_ref().map_or_else(
+        let subtitle = identity.map_or_else(
             || self.problem.clone(),
-            |b| {
-                format!(
-                    "{} GB VRAM    ·    Driver {}",
-                    (self.sample.total as f32 / 1024.).round(),
-                    b.driver
-                )
+            |(_, driver)| {
+                if self.sample.total > 0 {
+                    format!(
+                        "{} GB VRAM    ·    Driver {driver}",
+                        (self.sample.total as f32 / 1024.).round()
+                    )
+                } else {
+                    format!("Driver {driver}")
+                }
             },
         );
         p.text(r(0., top - 60., w, 26.), &subtitle, 15., false, 0xb8bbcd, 1);
@@ -2001,7 +2504,7 @@ impl App {
             c,
             0,
         );
-        let live = self.ready && self.sample.val[3].is_some();
+        let live = self.ready && self.sample.val.iter().any(Option::is_some);
         let state = if self.dry {
             "Rehearsal"
         } else if self.session.is_some() {

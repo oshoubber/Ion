@@ -1,4 +1,7 @@
-use crate::gpu::{Card, Fallible};
+use crate::{
+    curve_layout::{Layout, Snapshot, delta},
+    gpu::{Card, Fallible},
+};
 
 pub const CORE: usize = 0;
 pub const MEM: usize = 1;
@@ -20,8 +23,36 @@ pub const NAMES: [&str; 8] = [
     "Frequency",
 ];
 pub const UNITS: [&str; 8] = ["MHz", "MHz", "%", "°C", "%", "%", "mV", "MHz"];
-pub const N: usize = 127;
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub curve: bool,
+    pub core: bool,
+    pub memory: bool,
+    pub power: bool,
+    pub fan: bool,
+    pub boost: bool,
+    pub curve_reason: &'static str,
+    pub fan_reason: &'static str,
+    pub voltage_sensor: bool,
+    pub boost_readable: bool,
+}
+impl Capabilities {
+    pub fn graph(self, tab: usize) -> bool {
+        if tab == 0 { self.curve } else { self.fan }
+    }
+    pub fn control(self, i: usize) -> bool {
+        match i {
+            CORE => self.core,
+            MEM => self.memory,
+            VOLT => self.boost,
+            POWER => self.power,
+            TEMP => true,
+            FAN => self.fan,
+            _ => false,
+        }
+    }
+}
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Line {
     pub points: Vec<(i32, i32)>,
 }
@@ -90,6 +121,9 @@ impl Line {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
+    // The sparse handles are UI controls. A captured reference preserves driver
+    // bins between handles, including offsets with fractional MHz.
+    pub source: Option<std::sync::Arc<Capture>>,
     pub stock: bool,
     pub v: [i32; 6],
     pub mode: usize,
@@ -121,9 +155,9 @@ impl Draft {
         for a in &mut v {
             *a = num()?
         }
-        let mut line = || {
+        let mut line = |allow_empty: bool| {
             let n = num()?;
-            if !(2..=160).contains(&n) {
+            if !(2..=160).contains(&n) && !(allow_empty && n == 0) {
                 return None;
             }
             let mut p = vec![];
@@ -142,11 +176,12 @@ impl Draft {
             }
             Some(Line { points: p })
         };
-        let lines = [line()?, line()?];
+        let lines = [line(true)?, line(false)?];
         if it.next().is_some() {
             return None;
         }
         Some(Self {
+            source: None,
             stock,
             v,
             mode,
@@ -190,9 +225,58 @@ pub struct Board {
     pub fans: usize,
     pub signature: String,
     pub table: Box<[i32; 2312]>,
-    pub mask: [i32; 8],
-    pub editable: bool,
+    pub layout: Layout,
+    pub caps: Capabilities,
 }
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Capture {
+    pub uuid: String,
+    pub driver: String,
+    pub raw: Vec<(i32, i32)>,
+    pub offsets: Vec<i32>,
+    pub core: i32,
+    #[serde(skip)]
+    pub handles: Line,
+}
+impl Capture {
+    pub fn from_board(b: &Board) -> Self {
+        Self {
+            uuid: b.uuid.clone(),
+            driver: b.driver.clone(),
+            raw: b.base.clone(),
+            offsets: b.offsets.clone(),
+            core: b.initial.v[CORE],
+            handles: b.initial.lines[0].clone(),
+        }
+    }
+    pub fn prepare(&mut self, b: &Board) -> Fallible<()> {
+        if self.uuid != b.uuid || self.driver != b.driver {
+            return Err("Captured curve requires the original GPU and driver".into());
+        }
+        if self.raw.len() != b.base.len()
+            || self.offsets.len() != b.offsets.len()
+            || !self.raw.iter().map(|p| p.0).eq(b.base.iter().map(|p| p.0))
+            || self.raw.windows(2).any(|w| w[0].1 > w[1].1)
+            || self.raw.iter().any(|p| !(100..=4000).contains(&p.1))
+            || self
+                .offsets
+                .iter()
+                .any(|v| !(-1000 * b.layout.units()..=1000 * b.layout.units()).contains(v))
+            || !(-400..=250).contains(&self.core)
+        {
+            return Err("Invalid captured driver curve".into());
+        }
+        if self.raw.is_empty() {
+            return Ok(());
+        }
+        self.handles = reduce(&self.raw);
+        for p in &mut self.handles.points {
+            p.1 -= self.core;
+        }
+        Ok(())
+    }
+}
+
 fn reduce(raw: &[(i32, i32)]) -> Line {
     // Keep the driver trace unchanged. Handles edit the difference from this sparse envelope.
     let mut p = vec![raw[0], raw[raw.len() - 1]];
@@ -217,27 +301,24 @@ fn reduce(raw: &[(i32, i32)]) -> Line {
     }
     Line { points: p }
 }
-// V3 contains separate operating and base pairs. Reject any mismatch with
-// the V1 snapshot. Subtracting tuning offsets is unreliable on flattened curves.
+// V3 separates operating and stock pairs. Require exact agreement with V1.
 impl Stock {
-    fn read(c: &Card, mask: &[i32; 8], base: &[(i32, i32)]) -> Option<Self> {
-        if c.name != "NVIDIA GeForce RTX 5090" || *mask != [-1, -1, -1, -1, 15, 0, 0, 0] {
-            return None;
-        }
+    fn read(c: &Card, layout: Layout, base: &[(i32, i32)]) -> Option<Self> {
         let mut data = vec![0i32; 26 + 255 * 87];
         let header = (3 << 16) | 0x15B0C;
         data[0] = header;
-        data[1..9].copy_from_slice(mask);
+        data[1..9].copy_from_slice(&layout.mask);
+        // SAFETY: V3 has a versioned 0x15B0C-byte buffer with 255 records.
         unsafe { c.api(0x21537AD4, &mut data) }.ok()?;
-        if data[0] != header || data[1..9] != *mask || data[9] != 1 {
+        if data[0] != header || data[1..9] != layout.mask || data[9] != 1 {
             return None;
         }
-        let mut raw = Vec::with_capacity(N);
+        let mut raw = Vec::with_capacity(base.len());
         for (i, &(x, y)) in base.iter().enumerate() {
             let k = 26 + i * 87;
-            let mhz = data[k + 3] / 1000;
+            let mhz = data[k + 3] / layout.units();
             if data[k] != 0
-                || data[k + 1] / 1000 != y
+                || data[k + 1] / layout.units() != y
                 || data[k + 2] / 1000 != x
                 || data[k + 4] != data[k + 2]
                 || !(120..=3300).contains(&mhz)
@@ -253,111 +334,199 @@ impl Stock {
         })
     }
 }
+
+fn power_bounds([current, default, min, max]: [i32; 4]) -> Option<(i32, i32, i32)> {
+    if min < 1000
+        || max > 2_000_000
+        || !(min..=max).contains(&current)
+        || !(min..=max).contains(&default)
+    {
+        return None;
+    }
+    let value = (current * 100 + default / 2) / default;
+    let lo = (min * 100 + default - 1) / default;
+    let hi = max * 100 / default;
+    ((lo..=hi).contains(&value) && lo < hi).then_some((value, lo, hi))
+}
+
 impl Board {
-    // Read only the display curve. The guard still owns the original snapshot
-    // and independently checks the complete table before allowing a trial.
-    pub fn current(c: &Card, mask: &[i32; 8]) -> Fallible<Vec<(i32, i32)>> {
-        let mut m = [0; 1547];
-        m[1..9].copy_from_slice(mask);
-        let v = c.read::<1802>(0x21537AD4, 1, Some(&m))?;
-        (0..N)
-            .map(|i| {
-                let b = 17 + i * 7;
-                let (x, y) = (v[b + 2] / 1000, v[b + 1] / 1000);
-                if v[b] == 0 && (300..=1300).contains(&x) && (100..=4000).contains(&y) {
-                    Ok((x, y))
-                } else {
-                    Err("No current curve".into())
-                }
-            })
-            .collect()
+    pub fn support_summary(&self) -> String {
+        let c = self.caps;
+        let curve = if c.curve {
+            format!(
+                "{} points, stock reference {}",
+                self.layout.count,
+                self.stock.is_some()
+            )
+        } else {
+            c.curve_reason.into()
+        };
+        let fan = if c.fan {
+            format!("{} fans", self.fans)
+        } else {
+            c.fan_reason.into()
+        };
+        format!(
+            "Architecture 0x{:X} · V/F: {curve}\nCore offset {} · Memory offset {} · Power limit {} · Voltage boost {}\nFan control: {fan}",
+            self.layout.arch, c.core, c.memory, c.power, c.boost
+        )
     }
 
     pub fn read(c: &Card) -> Fallible<Self> {
-        let m = c.read::<1547>(0x507B4B59, 1, None)?;
-        let v = c.read::<1802>(0x21537AD4, 1, Some(&m))?;
-        let t = c.read::<2312>(0x23F1B133, 1, Some(&m))?;
-        let mut base = vec![];
-        let mut offsets = vec![];
-        let mask: [i32; 8] = m[1..9].try_into().unwrap();
-        let mut prev = 0;
-        for i in 0..N {
-            let b = 17 + i * 7;
-            let x = v[b + 2] / 1000;
-            let y = v[b + 1] / 1000;
-            let off = t[22 + i * 9];
-            if v[b] != 0
-                || t[17 + i * 9] != 0
-                || !(300..=1300).contains(&x)
-                || x <= prev
-                || base.last().is_some_and(|&(_, height)| y < height)
-                || !(100..=4000).contains(&y)
-                || !(-1_000_000..=1_000_000).contains(&off)
+        c.require_tuning()?;
+        let sample = c.sample();
+        if sample.val[3].is_none() {
+            return Err("Temperature sensor unavailable. Monitoring only.".into());
+        }
+        let voltage_sensor = sample.val[2].is_some();
+        let arch = crate::curve_layout::architecture(c).unwrap_or(0);
+        let curve = if voltage_sensor {
+            Snapshot::read(c, arch)
+        } else {
+            Err("Voltage sensor unavailable.")
+        };
+        let mut caps = Capabilities {
+            voltage_sensor,
+            curve: curve.is_ok(),
+            curve_reason: curve.as_ref().err().copied().unwrap_or(""),
+            ..Default::default()
+        };
+        let Snapshot {
+            layout,
+            base,
+            offsets,
+            table,
+        } = curve.unwrap_or_else(|_| Snapshot {
+            layout: Layout {
+                arch,
+                ..Default::default()
+            },
+            base: Vec::new(),
+            offsets: Vec::new(),
+            table: Box::new([0; 2312]),
+        });
+        let mut bounds = [(0, 0); 6];
+        let mut values = [0; 6];
+        bounds[TEMP] = (55, 83);
+        values[TEMP] = 83;
+
+        // Global P0 setters cannot preserve an unknown per-point tune.
+        // Never fall back to them on a malformed or unrecognized private table.
+        let global = voltage_sensor
+            && matches!(arch, 0x110 | 0x120)
+            && c.has_ml(b"nvmlDeviceSetClockOffsets\0");
+        let clock_range = |domain| {
+            c.clocks(domain)
+                .ok()
+                .and_then(|r| crate::clock_offsets::range(r, domain))
+        };
+        if caps.curve {
+            let units = layout.units();
+            let off = offsets[0];
+            if off % units == 0
+                && offsets.iter().all(|&o| o == off)
+                && (-400..=250).contains(&(off / units))
             {
-                return Err("Unrecognized driver curve".into());
+                values[CORE] = off / units;
             }
-            base.push((x, y));
-            offsets.push(off);
-            prev = x;
+            bounds[CORE] = (values[CORE], values[CORE]);
+            if let Some((_, lo, hi)) = clock_range(0)
+                && (lo..=hi).contains(&values[CORE])
+            {
+                bounds[CORE] = (lo, hi);
+            }
+            caps.core = bounds[CORE].0 != bounds[CORE].1;
+        } else if global && let Some((v, lo, hi)) = clock_range(0) {
+            values[CORE] = v;
+            bounds[CORE] = (lo, hi);
+            caps.core = lo < hi;
         }
-        let [power, watts, min, max] = c.power()?;
-        if !(1000..=2000000).contains(&watts)
-            || min < 1000
-            || max > 2000000
-            || !(min..=max).contains(&power)
+        if let Some((v, lo, hi)) = clock_range(2) {
+            // A nonzero public offset with a different private value is ambiguous.
+            let private = layout.memory_pair.map(|i| table[delta(i)] / 1000);
+            if let Some(mem) = private
+                .filter(|&m| (v == 0 || v == m) && (lo..=hi).contains(&m))
+                .or_else(|| global.then_some(v))
+            {
+                values[MEM] = mem;
+                bounds[MEM] = (lo, hi);
+                caps.memory = lo < hi;
+            }
+        }
+        let mut power = 0;
+        let mut watts = 0;
+        if c.has_ml(b"nvmlDeviceSetPowerManagementLimit\0")
+            && let Ok(range) = c.power()
+            && let Some((v, lo, hi)) = power_bounds(range)
         {
-            return Err("Invalid power range".into());
+            power = range[0];
+            watts = range[1];
+            values[POWER] = v;
+            bounds[POWER] = (lo, hi);
+            caps.power = true;
         }
-        let (lo, hi, fans) = c.fans()?;
-        if !(1..=50).contains(&lo) || hi != 100 {
-            return Err("Unrecognized fan range".into());
+
+        // Only a known automatic policy has a reliable fan rollback path.
+        let mut fans = 0;
+        let mut lo = 30;
+        caps.fan_reason = "Driver fan control unavailable.";
+        if let Some((min, max, policies)) = c.fan_probe()? {
+            fans = policies.len();
+            if policies.iter().any(|f| f.0 != 0) {
+                return Err("Set all GPU fans to Auto, then reopen Ion to enable tuning.".into());
+            }
+            if (0..=50).contains(&min)
+                && max == 100
+                && (1..=8).contains(&policies.len())
+                && c.has_ml(b"nvmlDeviceSetFanSpeed_v2\0")
+                && c.has_ml(b"nvmlDeviceSetDefaultFanSpeed_v2\0")
+            {
+                caps.fan = true;
+                caps.fan_reason = "";
+                // Never request a stopped fan even if firmware allows zero RPM.
+                lo = if min == 0 { 30 } else { min };
+            }
         }
-        let boost = c
-            .read::<10>(0x9DF23CA1, 1, None)
-            .ok()
-            .map(|v| v[1])
-            .filter(|v| (0..=100).contains(v));
-        let uniform = offsets.iter().all(|v| *v == offsets[0]) && offsets[0] % 1000 == 0;
-        let core = if uniform { offsets[0] / 1000 } else { 0 };
-        let mem = c.clocks(2)?;
-        let a = t[22 + 130 * 9];
-        let b = t[22 + 131 * 9];
-        // On this driver Afterburner's memory changes are in the last two table slots.
-        let memory = if a == b && a != 0 { a / 1000 } else { mem[3] };
-        let editable = c.name == "NVIDIA GeForce RTX 5090"
-            && mask == [-1, -1, -1, -1, 15, 0, 0, 0]
-            && v[17 + 127 * 7] == 1
-            && (127..130).all(|i| t[17 + i * 9] == 1)
-            && (130..132).all(|i| t[17 + i * 9] == 0 && v[18 + i * 7] > 10_000_000)
-            && a == b
-            && a % 1000 == 0
-            && (mem[3] == 0 || mem[3] == memory)
-            && fans.iter().all(|f| f.0 == 0)
-            && base.iter().any(|p| p.1 > 1500);
-        let mut bounds = [
-            (-400, 250),
-            (-1000, 2000),
-            ((min * 100 + watts - 1) / watts, max * 100 / watts),
-            (55, 83),
-            (0, if boost.is_some() { 100 } else { 0 }),
-            (lo, hi),
-        ];
-        bounds[MEM].0 = bounds[MEM].0.max(mem[4]);
-        bounds[MEM].1 = bounds[MEM].1.min(mem[5]);
-        let mut line = reduce(&base);
+        values[FAN] = lo.max(45);
+        bounds[FAN] = if caps.fan {
+            (lo, 100)
+        } else {
+            (values[FAN], values[FAN])
+        };
+
+        // Boost is a separate private operation. Keep it restricted to the
+        // original, verified Blackwell layout. Never request it for a curve edit.
+        if caps.curve
+            && let Ok(v) = c.read::<10>(0x9DF23CA1, 1, None)
+            && v[0] == 0x10028
+            && (0..=100).contains(&v[1])
+        {
+            caps.boost_readable = true;
+            values[VOLT] = v[1];
+            caps.boost = arch == 0x1b0
+                && layout.count == 127
+                && layout.memory_pair == Some(130)
+                && c.has_api(0xB9306D9B);
+            bounds[VOLT] = if caps.boost { (0, 100) } else { (v[1], v[1]) };
+        }
+        if !(caps.curve || caps.core || caps.memory || caps.power || caps.fan) {
+            return Err(format!(
+                "{} No verified tuning controls. Monitoring only.",
+                caps.curve_reason
+            ));
+        }
+        let mut line = if caps.curve {
+            reduce(&base)
+        } else {
+            Line::default()
+        };
         for p in &mut line.points {
-            p.1 -= core
+            p.1 -= values[CORE];
         }
         let initial = Draft {
+            source: None,
             stock: false,
-            v: [
-                core,
-                memory,
-                (power * 100 + watts / 2) / watts,
-                83,
-                boost.unwrap_or(0),
-                lo.max(45),
-            ],
+            v: values,
             mode: 0,
             lines: [
                 line,
@@ -373,31 +542,19 @@ impl Board {
                 },
             ],
         };
-        if initial
-            .v
-            .iter()
-            .zip(bounds)
-            .any(|(v, (l, h))| l > h || !(l..=h).contains(v))
-        {
-            return Err("Current settings outside Ion's editing range".into());
-        }
+        let stock = if caps.curve {
+            Stock::read(c, layout, &base)
+        } else {
+            None
+        };
         let signature = format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{layout:?}:{caps:?}:{bounds:?}:{values:?}:{watts}:{power}:{fans}:{base:?}:{}",
             c.uuid,
             c.driver,
-            power,
-            a,
-            mem[3],
-            boost.unwrap_or(-1),
-            fans.len(),
-            offsets
-                .iter()
-                .map(i32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
+            crate::guard::key(&table)
         );
-        Ok(Self {
-            stock: Stock::read(c, &mask, &base),
+        let b = Self {
+            stock,
             uuid: c.uuid.clone(),
             name: c.name.clone(),
             driver: c.driver.clone(),
@@ -407,12 +564,14 @@ impl Board {
             power,
             base,
             offsets,
-            fans: fans.len(),
+            fans,
             signature,
-            table: Box::new(t),
-            mask,
-            editable,
-        })
+            table,
+            layout,
+            caps,
+        };
+        b.validate(&b.initial)?;
+        Ok(b)
     }
     pub fn freq(&self, d: &Draft, x: i32) -> i32 {
         let p = &d.lines[0].points;
@@ -422,7 +581,10 @@ impl Board {
         }
         let (source, handles) = match &self.stock {
             Some(stock) if d.stock => (&stock.raw, &stock.handles),
-            _ => (&self.base, &self.initial.lines[0]),
+            _ => match &d.source {
+                Some(c) => (&c.raw, &c.handles),
+                None => (&self.base, &self.initial.lines[0]),
+            },
         };
         let raw = source
             .binary_search_by_key(&x, |a| a.0)
@@ -460,6 +622,9 @@ impl Board {
         d.lines[0].at(x) + d.v[CORE]
     }
     pub fn validate(&self, d: &Draft) -> Fallible<()> {
+        if d.stock && d.source.is_some() {
+            return Err("Conflicting curve references".into());
+        }
         if d.stock && self.stock.is_none() {
             return Err("Driver stock curve unavailable".into());
         }
@@ -471,10 +636,31 @@ impl Board {
         {
             return Err("Control outside driver limits".into());
         }
+        for i in 0..6 {
+            if !self.caps.control(i) && d.v[i] != self.initial.v[i] {
+                return Err(format!("{} unavailable", NAMES[i]));
+            }
+        }
+        if d.mode != 0 && !self.caps.fan {
+            return Err(self.caps.fan_reason.into());
+        }
+        if !self.caps.fan && d.lines[1] != self.initial.lines[1] {
+            return Err("Fan curve unavailable".into());
+        }
         for (i, l) in d.lines.iter().enumerate() {
+            if i == 0 && !self.caps.curve {
+                if !l.points.is_empty() || d.stock || !self.base.is_empty() {
+                    return Err("Voltage curve unavailable".into());
+                }
+                continue;
+            }
+            if i == 1 && !self.caps.fan {
+                continue;
+            }
             let p = &l.points;
             let b = &self.initial.lines[i].points;
             if p.len() < 2
+                || b.len() < 2
                 || p.len() > 160
                 || p[0].0 != b[0].0
                 || p.last().unwrap().0 != b.last().unwrap().0
@@ -495,26 +681,31 @@ impl Board {
     }
     pub fn plan(&self, d: &Draft) -> Fallible<Box<[i32; 2312]>> {
         self.validate(d)?;
-        if !self.editable {
-            return Err("Unverified adapter layout or manual fans in another app".into());
+        if let Some(c) = &d.source
+            && (c.raw.len() != self.base.len() || c.offsets.len() != self.base.len())
+        {
+            return Err("Invalid captured driver curve".into());
         }
         let mut t = self.table.clone();
-        t[1..9].copy_from_slice(&self.mask);
+        t[1..9].copy_from_slice(&self.layout.mask);
         let mut last = 0;
         for (i, &(x, old)) in self.base.iter().enumerate() {
             let y = self.freq(d, x);
             let (origin, prior) = if d.stock {
                 (self.stock.as_ref().unwrap().raw[i].1, 0)
+            } else if let Some(c) = &d.source {
+                (c.raw[i].1, c.offsets[i])
             } else {
                 (old, self.offsets[i])
             };
             let delta = y - origin;
-            let offset = prior + delta * 1000;
+            let units = self.layout.units();
+            let offset = prior + delta * units;
             if delta != 0
                 && (!(120..=3300).contains(&y)
                     || !(-500..=250).contains(&delta)
-                    || !(-1_000_000..=1_000_000).contains(&offset)
-                    || (offset > 350000 && offset > self.offsets[i]))
+                    || !(-1000 * units..=1000 * units).contains(&offset)
+                    || (offset > 350 * units && offset > prior))
             {
                 return Err(format!("Outside Ion limits at {x} mV. Reduce the change."));
             }
@@ -522,14 +713,30 @@ impl Board {
                 return Err(format!("Curve drops at {x} mV. Raise or flatten it."));
             }
             last = y;
-            t[22 + i * 9] = offset;
+            t[crate::curve_layout::delta(i)] = offset;
         }
-        if d.v[MEM] != self.initial.v[MEM] {
-            for i in 130..132 {
-                t[22 + i * 9] = d.v[MEM] * 1000
+        if d.v[MEM] != self.initial.v[MEM] && self.caps.curve {
+            let first = self
+                .layout
+                .memory_pair
+                .ok_or("No verified memory clock slots")?;
+            for i in first..first + 2 {
+                t[delta(i)] = d.v[MEM] * 1000
             }
         }
         Ok(t)
+    }
+    pub fn clean_start(&self) -> bool {
+        self.caps.curve
+            && self.caps.fan
+            && self.caps.memory
+            && self.caps.power
+            && self.caps.boost_readable
+            && self.stock.is_some()
+            && self.offsets.iter().all(|v| *v == 0)
+            && self.initial.v[MEM] == 0
+            && self.initial.v[VOLT] == 0
+            && self.power == self.watts
     }
     pub fn mw(&self, d: &Draft) -> i32 {
         if d.v[POWER] == self.initial.v[POWER] {

@@ -8,7 +8,9 @@
 
 ## Get started
 
-Save **Ion.exe** in a writable folder and run it. Ion reads NVIDIA telemetry through the installed driver. Sensor availability varies. Hardware tuning is experimental and restricted to a recognized RTX 5090 driver layout.
+Save **Ion.exe** in a writable folder and run it. Ion checks the installed NVIDIA driver for each control. **System → Copy GPU support** copies the model, driver and detected capabilities without the device ID or saved profiles.
+
+**NVIDIA compatibility is experimental.** Monitoring uses available sensors. The curve editor recognizes compatible Pascal, Turing, Ampere, Ada and Blackwell voltage tables. Maxwell can use driver-reported global clock offsets. Power and fan controls are checked separately. A supported generation does not guarantee that a particular card or driver permits writes. If Ion cannot verify the curve, it leaves that control unavailable. Multiple NVIDIA adapters are monitoring-only on GPU 0.
 
 - **Overview** keeps one graph in focus. **Monitor** shows ten histories together, including power, fan RPM and VRAM. Detach and pin the compact monitor over other windows.
 - **Tuning** lets you drag handles, type exact values, double-click to add a point and press Delete to remove one. Choose 1 or 15 MHz steps. Neighboring points move with you to keep the curve from dipping. Undo with **Ctrl+Z** and redo with **Ctrl+Shift+Z**.
@@ -17,9 +19,15 @@ Save **Ion.exe** in a writable folder and run it. Ion reads NVIDIA telemetry thr
 
 ![Comparing the draft at 895 mV with the dotted green stock curve](docs/editor.png)
 
+**System tray.** Enable **Start in system tray** to launch with just the rocket icon, including at Windows sign-in. X and Alt+F4 hide Ion while monitoring and confirmed tuning sessions continue. Click the rocket in the Windows notification area or launch Ion again to restore the window. To quit and end a session, right-click the rocket and choose **Exit Ion**, or use **Settings → Exit Ion**. The minimize button keeps Ion on the taskbar.
+
 ## Why it works this way
 
-Ion opens in monitoring mode. Curve edits stay in a draft so you can compare settings before touching hardware. The editor keeps the driver’s detailed steps between sparse handles. A separate guard checks the proposed changes and starts a 15-second confirmation window. It attempts to restore the opening state on timeout, exit, lost sensor data or a temperature cutoff. Ion never applies a profile at sign-in.
+Ion opens in monitoring mode. Curve edits stay in a draft so you can compare settings before touching hardware. The editor keeps the driver’s detailed steps between sparse handles. A separate guard checks the proposed changes and starts a 15-second confirmation window. It attempts to restore the opening state on timeout, exit, lost sensor data or a temperature cutoff. Sign-in tuning is off by default. For a manual trial, choose **Apply → Approve & test** and accept the Windows permission prompt if shown. Only the guard requests administrator access. Choose **Keep** within 15 seconds to continue the session. Sign-in never prompts and can fail if the driver requires elevation.
+
+**Curve tools** includes **Smooth between**. Select a node, choose the tool and click another node, or simply Shift-click the second node. Ion smooths the draft between the two fixed endpoints at the current zoom. Ctrl+Z undoes the edit. **Move plateau** previews a new starting voltage for the flat section at the same frequency. **Flatten right** holds the selected frequency at higher voltages. Applying to the GPU remains separate.
+
+Core and memory offsets step by 5 MHz. Fixed fan speed steps by 5 percentage points. Click a default label or double-click a track to reset a draft value. **Auto** returns control to the card. Measured speed can take several seconds to reach the requested target.
 
 The native Rust and GPUI interface samples sensors once a second, animates between readings and pauses main-window drawing when minimized. The pinned monitor uses a normal Windows window. Settings and profiles live in `%LOCALAPPDATA%\Ion`. Daily update checks are optional and installation requires your click.
 
@@ -30,9 +38,17 @@ The native Rust and GPUI interface samples sensors once a second, animates betwe
 
 </details>
 
+## Moving a curve from another tuner
+
+1. Open Ion with the tune active. In **Tuning**, unlock profiles, select an empty slot and choose **Capture**. Keep your original profile as a backup. Ion saves the detected driver points and their exact offsets alongside the handles. Older profiles containing only handles need a fresh capture for exact replay.
+2. When ready for a live trial, disable the other tuner’s automatic profile, return to stock, close the tuner and reopen Ion. Select the captured slot and review **Apply**. Use **Keep** only if the system is behaving normally. Check stability under your own workloads before relying on the tune.
+3. Choose **End session**. After Ion verifies the restore, **Settings → Start with Windows** and **Sign-in tuning → Enable** let you approve that exact saved profile. Approval is optional. Sign-in tuning skips the Keep prompt and waits ten seconds before applying. A different GPU, driver, plan, competing tuner or interrupted session blocks automatic application. Turn off sign-in tuning to edit the approved slot.
+
+Captures use Windows data protection and require the same Windows account, GPU and driver. **Voltage boost** is a separate driver percentage. It does not set a fixed voltage. The curve controls frequency targets at each voltage step.
+
 ## Disclaimer
 
-**Use at your own risk.** Live writes and recovery have not been validated on hardware. Tuning can cause instability, data loss or hardware damage. A driver crash or system freeze can prevent recovery. Save your work and close other tuners before starting a trial. Run `Ion.exe --rehearse` to try the controls with real readings and simulated writes. Screenshot values are examples from one card. Ion is independent of NVIDIA and MSI.
+**Use at your own risk.** One elevated RTX 5090 trial on driver 621.47 verified a temporary return to stock and automatic restoration of the original curve and memory offsets. A separate 40% fan trial verified that both fans returned to automatic control. Other settings, sign-in tuning and stability under load remain unverified. Tuning can cause instability, data loss or hardware damage. A driver crash or system freeze can prevent recovery. Save your work and close other tuners before starting a trial. Run `Ion.exe --rehearse` to try the controls with real readings and simulated writes. Screenshot values are examples from one card. Ion is independent of NVIDIA and MSI.
 
 ## Build
 

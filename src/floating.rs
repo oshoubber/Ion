@@ -391,7 +391,7 @@ fn draw(h: HWND, m: &Mini, dpi: f32) {
                 let app = &win.app;
                 let phase = app.phase();
                 if phase < 1.
-                    && (IsIconic(win.hwnd).as_bool() || !app.rendering)
+                    && (crate::tray::inactive(win.hwnd) || !app.rendering)
                     && crate::charts::changing(&app.history, 0..7)
                 {
                     SetTimer(Some(h), 2, USER_TIMER_MINIMUM, None);

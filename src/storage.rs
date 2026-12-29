@@ -17,7 +17,7 @@ pub fn root() -> PathBuf {
 pub fn rehearsal() -> bool {
     cfg!(feature = "rehearsal") || std::env::args_os().any(|s| s == "--rehearse")
 }
-fn put(name: &str, s: &str) -> Fallible<()> {
+pub(crate) fn put(name: &str, s: &str) -> Fallible<()> {
     let dir = root();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(name);
@@ -32,9 +32,9 @@ fn put(name: &str, s: &str) -> Fallible<()> {
     }
     .map_err(|e| e.to_string())
 }
-fn get(name: &str) -> Option<String> {
+pub(crate) fn get(name: &str) -> Option<String> {
     let p = root().join(name);
-    if p.metadata().ok()?.len() > 16384 {
+    if p.metadata().ok()?.len() > 32768 {
         return None;
     }
     fs::read_to_string(p).ok()
@@ -61,25 +61,151 @@ pub fn set_step(value: i32) -> Fallible<()> {
 pub fn profiles() -> [bool; 5] {
     std::array::from_fn(|i| root().join(format!("slot{}.ion", i + 1)).is_file())
 }
+// Keep the driver's exact kHz offsets separate from editable text. DPAPI
+// detects accidental edits and binds the capture to this Windows user.
+// It is not a boundary against other programs running as the same user.
+fn dpapi(input: &[u8], protect: bool) -> Fallible<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    if input.is_empty() || input.len() > 32768 {
+        return Err("Invalid protected record".into());
+    }
+    let src = CRYPT_INTEGER_BLOB {
+        cbData: input.len() as u32,
+        pbData: input.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: src references the live slice for this synchronous call. Windows
+    // owns the output allocation until LocalFree after the copy.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(
+                &src,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &src,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 || out.pbData.is_null() {
+            return Err("Windows could not verify this local record".into());
+        }
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Ok(bytes)
+    }
+}
+pub fn seal<T: serde::Serialize>(record: &T) -> Fallible<String> {
+    let json = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    Ok(dpapi(&json, true)?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+pub fn unseal<T: serde::de::DeserializeOwned>(text: &str) -> Fallible<T> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) || text.len() > 32768 {
+        return Err("Invalid protected record".into());
+    }
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "Invalid profile data".to_string())
+        })
+        .collect::<Fallible<Vec<_>>>()?;
+    serde_json::from_slice(&dpapi(&bytes, false)?)
+        .map_err(|_| "Unreadable profile reference".into())
+}
+
+pub fn pack(d: &Draft) -> Fallible<String> {
+    let mut text = d.serialize();
+    if let Some(capture) = &d.source {
+        text.push('|');
+        text.push_str(&seal(capture.as_ref())?);
+    }
+    if text.len() > 32000 {
+        return Err("Profile too large".into());
+    }
+    Ok(text)
+}
+pub fn unpack(text: &str, b: &Board) -> Fallible<Draft> {
+    let (text, source) = text
+        .split_once('|')
+        .map_or((text, None), |(a, c)| (a, Some(c)));
+    let mut d = Draft::parse(text).ok_or("Damaged profile")?;
+    if let Some(proof) = source {
+        if d.stock {
+            return Err("Conflicting curve references".into());
+        }
+        let mut c: Capture = unseal(proof)?;
+        c.prepare(b)?;
+        if c.raw != b.base || c.offsets != b.offsets || c.core != b.initial.v[CORE] {
+            d.source = Some(std::sync::Arc::new(c));
+        }
+    }
+    b.validate(&d)?;
+    Ok(d)
+}
 pub fn save(i: usize, b: &Board, d: &Draft) -> Fallible<()> {
     if locked() {
         return Err("Unlock profiles before saving".into());
     }
+    if i >= 5 {
+        return Err("Invalid profile".into());
+    }
     b.validate(d)?;
+    let mut saved = d.clone();
+    if !saved.stock && saved.source.is_none() {
+        saved.source = Some(std::sync::Arc::new(Capture::from_board(b)));
+    }
+    let body = pack(&saved)?;
+    let roundtrip = unpack(&body, b)?;
+    if roundtrip != *d {
+        return Err("Profile capture mismatch".into());
+    }
+    if crate::startup::slot() == Some(i) {
+        return Err("Turn off startup tuning before overwriting this profile".into());
+    }
     put(
         &format!("slot{}.ion", i + 1),
-        &format!("ION1 {}\n{}", b.uuid, d.serialize()),
+        &format!("ION2 {}\n{}", b.uuid, body),
     )
 }
-pub fn load(i: usize, b: &Board) -> Fallible<Draft> {
-    let s = get(&format!("slot{}.ion", i + 1)).ok_or("Could not read this profile")?;
+pub fn profile(i: usize) -> Fallible<String> {
+    if i >= 5 {
+        return Err("Invalid profile".into());
+    }
+    get(&format!("slot{}.ion", i + 1)).ok_or("Could not read this profile".into())
+}
+pub fn decode_profile(s: &str, b: &Board) -> Fallible<Draft> {
     let (id, data) = s.split_once('\n').ok_or("Damaged profile")?;
+    if id == format!("ION2 {}", b.uuid) {
+        let d = unpack(data, b)?;
+        if !d.stock && !data.contains('|') {
+            return Err("Missing driver reference".into());
+        }
+        return Ok(d);
+    }
     if id != format!("ION1 {}", b.uuid) {
         return Err("Profile belongs to another GPU".into());
     }
     let d = Draft::parse(data).ok_or("Damaged profile")?;
     b.validate(&d)?;
     Ok(d)
+}
+pub fn load(i: usize, b: &Board) -> Fallible<Draft> {
+    decode_profile(&profile(i)?, b)
 }
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 fn command() -> Fallible<String> {

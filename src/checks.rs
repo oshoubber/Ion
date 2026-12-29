@@ -13,6 +13,7 @@ fn fixture() -> Board {
         (1240, 2722),
     ];
     let initial = Draft {
+        source: None,
         stock: false,
         v: [0, 0, 100, 83, 0, 50],
         mode: 0,
@@ -54,8 +55,23 @@ fn fixture() -> Board {
         fans: 2,
         signature: String::new(),
         table,
-        mask: [0; 8],
-        editable: true,
+        layout: crate::curve_layout::Layout {
+            arch: 0x1b0,
+            mask: [0; 8],
+            count: 9,
+            memory_pair: Some(130),
+        },
+        caps: Capabilities {
+            curve: true,
+            core: true,
+            memory: true,
+            boost: true,
+            power: true,
+            fan: true,
+            voltage_sensor: true,
+            boost_readable: true,
+            ..Default::default()
+        },
     }
 }
 #[test]
@@ -121,8 +137,105 @@ fn invalid_settings_fail_closed() {
     d.lines[0] = b.initial.lines[0].clone();
     d.lines[1].points[2].1 = 31;
     assert!(b.plan(&d).is_err());
-    b.editable = false;
+    b.caps.curve = false;
     assert!(b.plan(&b.initial).is_err());
+}
+#[test]
+fn curve_only_does_not_need_fan_writes_or_memory_support() {
+    let mut b = fixture();
+    b.name = "NVIDIA GeForce RTX 3080".into();
+    b.layout.arch = 0x170;
+    b.layout.memory_pair = None;
+    b.caps.memory = false;
+    b.caps.fan = false;
+    b.caps.boost = false;
+    let mut d = b.initial.clone();
+    d.lines[0].points[3].1 -= 15;
+    let plan = b.plan(&d).unwrap();
+    assert_ne!(&plan, &b.table);
+    assert_eq!(plan[22 + 130 * 9], b.table[22 + 130 * 9]);
+    d.mode = 1;
+    assert!(b.plan(&d).is_err());
+    d.mode = 0;
+    d.v[MEM] = 15;
+    assert!(b.plan(&d).is_err());
+}
+#[test]
+fn public_controls_have_no_private_table_writes() {
+    let mut b = fixture();
+    b.layout = Default::default();
+    b.caps = Capabilities {
+        power: true,
+        fan: true,
+        ..Default::default()
+    };
+    b.base.clear();
+    b.offsets.clear();
+    b.initial.lines[0] = Line::default();
+    let mut d = b.initial.clone();
+    d.v[POWER] = 90;
+    d.mode = 1;
+    assert_eq!(b.plan(&d).unwrap(), b.table);
+    assert_eq!(Draft::parse(&d.serialize()), Some(d.clone()));
+    assert!(!b.clean_start());
+    let saved = crate::storage::pack(&d).unwrap();
+    assert_eq!(crate::storage::unpack(&saved, &b).unwrap(), d);
+    let mut capture = Capture::from_board(&b);
+    assert!(capture.prepare(&b).is_ok());
+    d.v[CORE] = 15;
+    assert!(b.plan(&d).is_err());
+    d.v[CORE] = 0;
+    d.lines[0] = fixture().initial.lines[0].clone();
+    assert!(b.plan(&d).is_err());
+}
+
+#[test]
+fn dynamic_memory_pair_does_not_overwrite_fixed_5090_indices() {
+    let mut b = fixture();
+    b.layout.arch = 0x170;
+    b.layout.memory_pair = Some(99);
+    b.table[22 + 130 * 9] = 7023;
+    b.table[22 + 131 * 9] = 457;
+    let mut draft = b.initial.clone();
+    draft.v[MEM] = 250;
+    let plan = b.plan(&draft).unwrap();
+    let mut expected = b.table.clone();
+    expected[22 + 99 * 9] = 250000;
+    expected[22 + 100 * 9] = 250000;
+    assert_eq!(plan, expected);
+}
+
+#[test]
+fn support_report_excludes_hardware_identifiers_and_tuning_values() {
+    let mut b = fixture();
+    b.uuid = "unique-board-id".into();
+    b.signature = "sensitive-snapshot".into();
+    let summary = b.support_summary();
+    assert!(!summary.contains(&b.uuid) && !summary.contains(&b.signature));
+    assert!(!summary.contains("2722"));
+    assert!(summary.contains("9 points"));
+}
+
+#[test]
+fn capture_rejects_changed_slot_counts_and_voltage_mapping() {
+    let b = fixture();
+    let mut capture = Capture::from_board(&b);
+    capture.prepare(&b).unwrap();
+    capture.raw[2].0 += 1;
+    assert!(capture.prepare(&b).is_err());
+    capture.raw[2].0 -= 1;
+    capture.offsets.pop();
+    assert!(capture.prepare(&b).is_err());
+}
+#[test]
+fn pascal_edits_use_half_khz_units_and_preserve_fractional_offsets() {
+    let mut b = fixture();
+    b.layout.arch = 0x130;
+    let mut draft = b.initial.clone();
+    draft.lines[0].points[3].1 -= 15;
+    let plan = b.plan(&draft).unwrap();
+    assert_eq!(plan[22 + 5 * 9], b.offsets[5] - 30000);
+    assert_eq!(plan[22 + 2 * 9], b.offsets[2]);
 }
 #[test]
 fn software_fan_floors_and_interpolation() {
@@ -210,6 +323,8 @@ fn stock_is_distinct_and_requires_driver_data() {
 #[ignore = "Requires a local supported NVIDIA GPU, read only"]
 fn read_stock() {
     let b = Board::read(&crate::gpu::Card::open().unwrap()).unwrap();
+    println!("{}", b.support_summary());
+    assert_eq!(b.plan(&b.initial).unwrap(), b.table);
     let mut d = b.initial.clone();
     d.stock = true;
     d.v[CORE] = 0;
@@ -298,13 +413,14 @@ fn pointer_pace_is_uniform_across_the_window_and_returns_to_idle() {
 #[ignore = "Uses the local NVIDIA reader and a temporary settings directory"]
 fn editor_stock_undo_redo() {
     use crate::app::{App, Id};
-    let mut a = App::new(Default::default());
+    let mut a = App::new(Default::default(), crate::storage::Prefs::read());
     let b = Board::read(&crate::gpu::Card::open().unwrap()).unwrap();
     let original = b.initial.clone();
     a.board = Some(Box::new(b));
     a.edit = Some(crate::app::Edit {
         d: original.clone(),
         selected: [0, 0],
+        samples: Vec::new(),
     });
     a.page = 0;
     a.action(Id::StockOverlay);
@@ -321,4 +437,338 @@ fn editor_stock_undo_redo() {
     assert_eq!(a.e().d, reset);
     a.action(Id::Reset);
     assert_eq!(a.e().d, original);
+}
+
+#[test]
+fn slider_detents_and_limits() {
+    use crate::{app::SliderScale, paint::r};
+    let b = fixture();
+    let track = r(30., 0., 320., 20.);
+    for (i, default) in [(CORE, 0), (MEM, 0), (FAN, 45)] {
+        let s = SliderScale::new(i, b.bounds[i]);
+        assert_eq!(s.default, default);
+        let x = s.x(track, default);
+        for dx in [-6., 0., 6.] {
+            assert_eq!(s.drag(track, x + dx), default);
+        }
+        assert_eq!(s.drag(track, 0.), s.lo);
+        assert_eq!(s.drag(track, 999.), s.hi);
+        assert_eq!(s.nudge(default, 1), default + 5);
+        assert_eq!(s.nudge(default, -1), default - 5);
+        assert_eq!(s.round(default + 3), default + 5);
+        assert_eq!(s.round(default - 3), default - 5);
+        for dx in 0..=320 {
+            assert_eq!(s.drag(track, track.x + dx as f32) % 5, 0);
+        }
+    }
+    let s = SliderScale::new(MEM, (-998, 1998));
+    assert_eq!(s.nudge(-3, -1), -5);
+    assert_eq!(s.nudge(-3, 1), 0);
+    assert_eq!(s.nudge(-998, -1), -998);
+    assert_eq!(s.nudge(1995, 1), 1998);
+    for i in [POWER, TEMP, VOLT] {
+        assert_eq!(SliderScale::new(i, b.bounds[i]).step, 1);
+    }
+}
+
+#[test]
+#[ignore = "Starts the read-only monitor in a temporary settings directory"]
+fn slider_editing() {
+    use crate::{
+        app::{App, Edit, Hit, Id},
+        paint::r,
+    };
+    let mut a = App::new(Default::default(), crate::storage::Prefs([false; 4]));
+    let b = fixture();
+    a.edit = Some(Edit {
+        d: b.initial.clone(),
+        selected: [0, 0],
+        samples: Vec::new(),
+    });
+    a.board = Some(Box::new(b));
+    a.page = 0;
+    let track = r(10., 0., 300., 20.);
+    a.tracks[MEM] = track;
+    a.hits = vec![Hit {
+        id: Id::Slider(MEM),
+        b: track,
+        label: String::new(),
+        enabled: true,
+    }];
+    a.press(230., 10., false);
+    a.release(230., 10.);
+    assert_eq!(a.val(MEM), 1200);
+    a.press(230., 10., false);
+    a.motion(115., 10.);
+    a.release(115., 10.);
+    assert_eq!(a.val(MEM), 0);
+    a.action(Id::Undo);
+    assert_eq!(a.val(MEM), 1200);
+    a.action(Id::Redo);
+    assert_eq!(a.val(MEM), 0);
+    a.motion(110., 10.);
+    a.wheel(1.);
+    assert_eq!(a.val(MEM), 5);
+    a.press(230., 10., true);
+    a.release(230., 10.);
+    assert_eq!(a.val(MEM), 0);
+    a.key(37, false, false);
+    assert_eq!(a.val(MEM), -5);
+    a.action(Id::SliderDefault(MEM));
+    assert_eq!(a.val(MEM), 0);
+    a.input = Some((FAN, "98".into(), false));
+    a.key(13, false, false);
+    assert_eq!(a.val(FAN), 100);
+    a.action(Id::SliderDefault(FAN));
+    assert_eq!(a.val(FAN), 45);
+    assert_eq!(a.e().d.mode, 0);
+}
+
+#[test]
+fn segment_keeps_endpoints_and_all_outside_bins() {
+    let b = fixture();
+    let mut d = b.initial.clone();
+    d.v[CORE] = 15;
+    for step in [1, 15] {
+        for bend in -100..=100 {
+            let out = b.segment(&d, 895, 700, bend, step).unwrap();
+            assert_eq!(out, b.segment(&d, 700, 895, bend, step).unwrap());
+            assert_eq!(out.v, d.v);
+            assert_eq!(out.lines[1], d.lines[1]);
+            assert_eq!(out.mode, d.mode);
+            let mut last = 0;
+            for &(x, _) in &b.base {
+                let y = b.freq(&out, x);
+                if x <= 700 || x >= 895 {
+                    assert_eq!(y, b.freq(&d, x))
+                }
+                assert!(y >= last);
+                last = y;
+            }
+            b.validate(&out).unwrap();
+        }
+    }
+    let straight = b.segment(&d, 870, 895, 0, 1).unwrap();
+    assert_eq!(b.freq(&straight, 885), 2263);
+    assert!(b.plan(&straight).is_err());
+    let later = b.segment(&d, 870, 895, -80, 1).unwrap();
+    assert!(b.freq(&later, 885) < b.freq(&straight, 885));
+    assert!(b.segment(&d, 895, 950, 0, 1).is_err());
+    assert!(b.segment(&d, 870, 870, 0, 1).is_err());
+    assert!(b.segment(&d, 700, 870, 0, 1).is_err());
+}
+
+#[test]
+fn plateau_holds_clock_and_uses_driver_bins() {
+    let b = fixture();
+    let d = &b.initial;
+    assert_eq!(b.plateau_step(d, 895, -1), Some(890));
+    assert_eq!(b.plateau_step(d, 895, 1), Some(925));
+    assert_eq!(b.plateau_step(d, 885, -1), None);
+    assert_eq!(&b.move_plateau(d, 895).unwrap(), d);
+    for invalid in [870, 893, 950] {
+        assert!(b.move_plateau(d, invalid).is_err())
+    }
+    let out = b.move_plateau(d, 890).unwrap();
+    assert_eq!(out.v, d.v);
+    for &(x, y) in &b.base {
+        if x <= 870 {
+            assert_eq!(b.freq(&out, x), y)
+        }
+        if x >= 890 {
+            assert_eq!(b.freq(&out, x), 2722)
+        }
+    }
+    assert!(b.plan(&out).is_err());
+    let mut rising = d.clone();
+    rising.lines[0].points.last_mut().unwrap().1 += 15;
+    assert!(b.plateau(&rising).is_none());
+}
+
+#[test]
+#[ignore = "Uses an isolated editor and the read-only NVIDIA monitor"]
+fn curve_tools_are_transactional() {
+    use crate::{
+        app::{App, Edit, Hit, Id},
+        curve_tools::Tool,
+        paint::r,
+    };
+    let mut a = App::new(Default::default(), crate::storage::Prefs([false; 4]));
+    let b = fixture();
+    let initial = b.initial.clone();
+    a.board = Some(Box::new(b));
+    a.edit = Some(Edit {
+        d: initial.clone(),
+        selected: [3, 0],
+        samples: Vec::new(),
+    });
+    a.page = 0;
+    a.tab = 0;
+    a.step = 1;
+    a.action(Id::CurveMenu);
+    a.action(Id::MovePlateau);
+    a.action(Id::ToolStep(-1));
+    assert!(a.curve_preview.as_ref().unwrap().blocked.is_some());
+    a.action(Id::UseCurve);
+    assert_eq!(a.e().d, initial);
+    a.key(27, false, false);
+    assert!(a.curve_tool.is_none());
+    a.action(Id::CurveMenu);
+    a.action(Id::Shape);
+    a.action(Id::Endpoint(4));
+    assert_eq!(a.curve_tool, Some(Tool::Pick));
+    a.zoom = 2.5;
+    a.center = 868.;
+    a.action(Id::Endpoint(2));
+    assert!(a.curve_tool.is_none());
+    assert!(a.curve_preview.is_none());
+    assert_eq!((a.zoom, a.center), (2.5, 868.));
+    let candidate = a.e().d.clone();
+    assert_ne!(candidate, initial);
+    assert!(!a.e().samples.is_empty());
+    assert!(a.e().samples.iter().all(|x| (871..895).contains(x)));
+    assert_eq!(a.undo.len(), 1);
+    assert!(a.session.is_none());
+    a.key(crate::vk("z"), true, false);
+    assert_eq!(a.e().d, initial);
+    assert!(a.e().samples.is_empty());
+    assert!(a.undo.is_empty());
+    a.action(Id::CurveMenu);
+    a.action(Id::Shape);
+    a.key(27, false, false);
+    assert!(a.curve_tool.is_none());
+    assert_eq!(a.e().d, initial);
+    a.hits = vec![Hit {
+        id: Id::Node(2),
+        b: r(0., 0., 20., 20.),
+        label: String::new(),
+        enabled: true,
+    }];
+    a.hits.push(Hit {
+        id: Id::Node(3),
+        b: r(6., 0., 20., 20.),
+        label: String::new(),
+        enabled: true,
+    });
+    assert_eq!(a.hit(10., 10.), Id::Node(2));
+    assert_eq!(a.hit(16., 10.), Id::Node(3));
+    a.press_with_shift(10., 10., false, true);
+    a.release(10., 10.);
+    assert!(a.curve_tool.is_none());
+    assert_eq!((a.zoom, a.center), (2.5, 868.));
+    assert_eq!(a.e().d, candidate);
+    assert_eq!(a.undo.len(), 1);
+    assert_eq!(a.val(X), 895);
+    assert_eq!(a.val(Y), 2722);
+    a.action(Id::Undo);
+    assert_eq!(a.e().d, initial);
+    a.action(Id::Redo);
+    assert_eq!(a.e().d, candidate);
+    assert!(a.session.is_none());
+    a.action(Id::Undo);
+    a.board.as_mut().unwrap().caps.curve = false;
+    a.action(Id::Shape);
+    a.action(Id::Endpoint(2));
+    assert_eq!(a.e().d, initial);
+    assert!(a.undo.is_empty());
+    a.action(Id::CancelCurve);
+    a.tab = 1;
+    a.action(Id::CurveMenu);
+    assert!(a.curve_tool.is_none());
+}
+
+#[test]
+fn shape_starts_near_the_existing_ramp_in_either_order() {
+    let b = fixture();
+    let k = b.initial_bend(&b.initial, 895, 870);
+    assert!(k < -80);
+    assert_eq!(k, b.initial_bend(&b.initial, 870, 895));
+    assert_eq!(b.initial_bend(&b.initial, 895, 950), 0);
+    for bend in [-90, -50, 0, 45, 100] {
+        let curve = b.segment(&b.initial, 870, 895, bend, 1).unwrap();
+        assert!((b.initial_bend(&curve, 895, 870) - bend).abs() <= 1);
+    }
+}
+
+#[test]
+fn smooth_ramp_after_flat_section_preserves_the_flat_clock_and_limits() {
+    let mut b = fixture();
+    b.base = vec![
+        (450, 180),
+        (720, 480),
+        (725, 480),
+        (735, 480),
+        (740, 480),
+        (745, 480),
+        (750, 480),
+        (760, 480),
+        (765, 480),
+        (770, 480),
+        (775, 480),
+        (785, 480),
+        (790, 480),
+        (795, 517),
+        (800, 592),
+        (810, 682),
+        (815, 772),
+        (820, 847),
+        (825, 937),
+        (835, 1027),
+        (840, 1102),
+        (845, 1192),
+        (850, 1282),
+        (860, 1357),
+        (865, 1447),
+        (870, 1537),
+        (875, 1612),
+        (885, 1942),
+        (890, 2332),
+        (895, 2722),
+        (900, 2722),
+        (1240, 2722),
+    ];
+    b.offsets = vec![40469; b.base.len()];
+    b.offsets[1..11].copy_from_slice(&[
+        292117, 289308, 283691, 280881, 278071, 275264, 269647, 266838, 264028, 261220,
+    ]);
+    b.offsets[27..30].copy_from_slice(&[199425, 196617, 899807]);
+    for (i, v) in b.offsets.iter().enumerate() {
+        b.table[22 + i * 9] = *v;
+    }
+    b.initial.lines[0].points = vec![
+        (450, 180),
+        (720, 480),
+        (790, 480),
+        (835, 1027),
+        (870, 1537),
+        (895, 2722),
+        (1240, 2722),
+    ];
+    let original = &b.initial;
+    let fit = b
+        .segment(original, 720, 895, b.initial_bend(original, 720, 895), 1)
+        .unwrap();
+    assert_eq!(b.freq(&fit, 760), 597);
+    assert!(b.plan(&fit).unwrap_err().contains("760 mV"));
+    for step in [1, 15] {
+        let out = b.smooth_segment(original, 720, 895, step).unwrap();
+        assert_eq!(out, b.smooth_segment(original, 895, 720, step).unwrap());
+        assert_ne!(out, *original);
+        assert_eq!(out.v, original.v);
+        assert_eq!(out.lines[1], original.lines[1]);
+        let plan = b.plan(&out).unwrap();
+        for (i, &(x, old)) in b.base.iter().enumerate() {
+            let y = b.freq(&out, x);
+            if x <= 790 || x >= 895 {
+                assert_eq!(y, old);
+                assert_eq!(plan[22 + i * 9], b.offsets[i]);
+            }
+            assert_eq!((y - old) % step, 0);
+        }
+    }
+    // A valid short interval keeps its existing single-arc behavior.
+    let short = b
+        .segment(original, 870, 895, b.initial_bend(original, 870, 895), 1)
+        .unwrap();
+    assert_eq!(b.smooth_segment(original, 870, 895, 1).unwrap(), short);
 }

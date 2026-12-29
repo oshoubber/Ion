@@ -4,13 +4,19 @@ mod app;
 mod charts;
 #[cfg(test)]
 mod checks;
+mod clock_offsets;
+mod curve_layout;
+mod curve_tools;
+mod elevation;
 mod floating;
 mod gpu;
 mod guard;
 mod minimize;
 mod model;
 mod paint;
+mod startup;
 mod storage;
+mod tray;
 mod ui;
 mod updater;
 use app::{App, Id};
@@ -66,11 +72,22 @@ thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|c| f(c.borrow_mut().as_mut().unwrap()))
 }
-fn action(id: Id, w: &mut g::Window) {
+fn action(id: Id, w: &mut g::Window, cx: &g::App) {
     match id {
+        Id::CopySupport => {
+            let report = with_state(|v| v.app.gpu_report());
+            cx.write_to_clipboard(g::ClipboardItem::new_string(report));
+            with_state(|v| v.app.say("GPU support details copied"));
+        }
         Id::Close => w.remove_window(),
         Id::Max => w.zoom_window(),
         Id::Min => w.minimize_window(),
+        Id::ToTray => {
+            let hwnd = with_state(|v| v.hwnd);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
         Id::Detach => {
             let h = with_state(|v| v.hwnd);
             if let Err(e) = floating::toggle(h) {
@@ -86,11 +103,7 @@ fn action(id: Id, w: &mut g::Window) {
 
 fn schedule(w: &mut g::Window, cx: &g::App) {
     let pending = with_state(|v| {
-        if v.scheduled
-            || !v.app.rendering
-            || !w.is_visible()
-            || unsafe { IsIconic(v.hwnd).as_bool() }
-        {
+        if v.scheduled || !v.app.rendering || !w.is_visible() || tray::inactive(v.hwnd) {
             return false;
         }
         v.scheduled = true;
@@ -103,7 +116,7 @@ fn schedule(w: &mut g::Window, cx: &g::App) {
     w.on_next_frame(move |w, cx| {
         let draw = with_state(|v| {
             v.scheduled = false;
-            if !v.app.rendering || unsafe { IsIconic(v.hwnd).as_bool() } {
+            if !v.app.rendering || tray::inactive(v.hwnd) {
                 return false;
             }
             v.app.interactive
@@ -180,10 +193,10 @@ struct Ion {
 impl g::Render for Ion {
     fn render(&mut self, _: &mut g::Window, _: &mut g::Context<Self>) -> impl g::IntoElement {
         div().size_full().track_focus(&self.focus)
-        .on_key_down(|e,w,_|{
+        .on_key_down(|e,w,cx|{
             let k=&e.keystroke;
             let id=with_state(|v|v.app.key(vk(&k.key),k.modifiers.control,k.modifiers.shift));
-            action(id,w);
+            action(id,w,cx);
         })
         .child(canvas(|_,_,_|(),|_,_,w,cx|{
             w.on_mouse_event(|e:&g::MouseMoveEvent,p,w,_|{
@@ -207,7 +220,7 @@ impl g::Render for Ion {
                 let drag=with_state(|v|{
                     let a=&mut v.app;
                     if y<65. && a.modal.is_none() && a.hit(x,y)==Id::None{return Some(v.hwnd);}
-                    a.press(x,y,e.click_count>=2);None
+                    a.press_with_shift(x,y,e.click_count>=2,e.modifiers.shift);None
                 });
                 if let Some(hwnd)=drag{
                     if e.click_count>1 {w.zoom_window();}
@@ -217,10 +230,10 @@ impl g::Render for Ion {
                     }}
                 } else {w.refresh();}
             });
-            w.on_mouse_event(|e:&g::MouseUpEvent,p,w,_|{
+            w.on_mouse_event(|e:&g::MouseUpEvent,p,w,cx|{
                 if p.bubble() && e.button==MouseButton::Left{
                     let id=with_state(|v|v.app.release(e.position.x.into(),e.position.y.into()));
-                    action(id,w);
+                    action(id,w,cx);
                 }
             });
             w.on_mouse_event(|e:&g::ScrollEvent,p,w,_|{
@@ -246,10 +259,23 @@ fn main() {
         }
         return;
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--trial-guard")
+    {
+        elevation::serve();
+        return;
+    }
     if std::env::args_os().any(|s| s == "--simulate-guard" || s == "--guard") {
-        if let Err(e) = guard::run(std::env::args_os().any(|s| s == "--simulate-guard")) {
-            println!("end {e}")
-        }
+        guard::serve(
+            std::env::args_os().any(|s| s == "--simulate-guard"),
+            false,
+            std::io::stdin(),
+            std::io::stdout(),
+        );
+        return;
+    }
+    if tray::reopen_existing() {
         return;
     }
     gpui_renderer_d3d11::ion_lightfall::install_lightfall(
@@ -265,14 +291,30 @@ fn main() {
                     .collect(),
             )
             .expect("embedded IBM Plex Sans faces");
+        cx.on_app_quit(|_| {
+            STATE.with(|slot| {
+                if let Ok(mut state) = slot.try_borrow_mut()
+                    && let Some(session) = state.as_mut().and_then(|s| s.app.session.as_mut())
+                {
+                    session.signal("stop");
+                }
+            });
+            std::future::ready(())
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             floating::close();
             cx.quit();
         })
         .detach();
+        let prefs = storage::Prefs::read();
+        // Update handoffs need a visible first frame to confirm a successful launch.
+        let start_in_tray = prefs.0[1] && !tray::update_launch();
         let bounds = g::Bounds::centered(None, size(px(1180.), px(810.)), cx);
         let open = cx.open_window(
             g::WindowOptions {
+                show: !start_in_tray,
+                focus: !start_in_tray,
                 window_bounds: Some(g::WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(970.), px(726.))),
                 titlebar: Some(g::TitlebarOptions {
@@ -283,7 +325,7 @@ fn main() {
                 inactive_frame_interval: None,
                 ..Default::default()
             },
-            |w, cx| {
+            move |w, cx| {
                 let RawWindowHandle::Win32(handle) =
                     HasWindowHandle::window_handle(w).unwrap().as_raw()
                 else {
@@ -297,7 +339,7 @@ fn main() {
                 let now = Instant::now();
                 STATE.with(|slot| {
                     *slot.borrow_mut() = Some(State {
-                        app: App::new(hwnd),
+                        app: App::new(hwnd, prefs),
                         hwnd,
                         rocket: paint::rocket(),
                         adapter,
@@ -306,15 +348,9 @@ fn main() {
                         deadline: now,
                     })
                 });
-                w.on_next_frame(|w, _| {
-                    updater::handoff::startup_ready();
-                    if with_state(|v| v.app.prefs.0[1])
-                        && !std::env::args_os()
-                            .any(|a| a == "--update-start" || a == "--update-rollback")
-                    {
-                        w.minimize_window();
-                    }
-                });
+                if !start_in_tray {
+                    w.on_next_frame(|_, _| updater::handoff::startup_ready());
+                }
                 w.observe_window_visibility(|visibility, w, _| {
                     if visibility.is_visible() {
                         with_state(|v| {
@@ -326,9 +362,25 @@ fn main() {
                     }
                 })
                 .detach();
-                w.on_window_should_close(cx, |w, _| {
+                let (tray, registered) = tray::Tray::install(hwnd);
+                // Explorer may still be starting at sign-in. Keep a way back into Ion
+                // even if the shell never accepts our icon.
+                let mut retry_icon = start_in_tray && !registered;
+                let retry_until = now + Duration::from_secs(10);
+                if retry_icon && tray.is_none() {
+                    retry_icon = false;
+                    w.activate_window();
+                }
+                w.on_window_should_close(cx, move |w, _| {
+                    if !tray::take_exit() {
+                        if !tray.as_ref().is_some_and(tray::Tray::hide) {
+                            w.minimize_window();
+                        }
+                        return false;
+                    }
                     let close = with_state(|v| v.app.close()) == Id::Close;
-                    if !close {
+                    if !close && !with_state(|v| v.app.exit_pending) {
+                        tray::show(hwnd);
                         w.refresh();
                     }
                     close
@@ -338,13 +390,20 @@ fn main() {
                     w.focus(&focus, cx);
                     cx.spawn_in(w, async move |_, cx| {
                         let mut memory = minimize::Minimize::default();
+                        let mut delay = 200;
                         loop {
                             cx.background_executor()
-                                .timer(Duration::from_millis(200))
+                                .timer(Duration::from_millis(delay))
                                 .await;
                             if cx
                                 .update(|w, _| {
-                                    let minimized = unsafe { IsIconic(hwnd).as_bool() };
+                                    if retry_icon {
+                                        retry_icon = !tray::ensure_access(
+                                            hwnd,
+                                            Instant::now() >= retry_until,
+                                        );
+                                    }
+                                    let minimized = tray::inactive(hwnd);
                                     memory.tick(minimized);
                                     let updates = with_state(|v| {
                                         v.app
@@ -355,7 +414,7 @@ fn main() {
                                         w.remove_window();
                                         return;
                                     }
-                                    let redraw = with_state(|v| {
+                                    let (redraw, alert) = with_state(|v| {
                                         let a = &mut v.app;
                                         let stale = a.stale;
                                         a.poll();
@@ -363,8 +422,33 @@ fn main() {
                                         if sample {
                                             floating::refresh();
                                         }
-                                        a.tick() || updates || sample && !a.rendering
+                                        let guarded = a.session.is_some();
+                                        let changed = a.tick();
+                                        // Keep the full heartbeat cadence during tuning. In the tray, follow the one-second sensor feed once working-set trimming settles.
+                                        delay = if minimized
+                                            && matches!(memory, minimize::Minimize::Trimmed)
+                                            && !guarded
+                                            && !floating::active()
+                                        {
+                                            1000
+                                        } else {
+                                            200
+                                        };
+                                        (
+                                            changed || updates || sample && !a.rendering,
+                                            guarded
+                                                && a.session.is_none()
+                                                && a.notice.contains("unverified"),
+                                        )
                                     });
+                                    if with_state(|v| v.app.exit_pending && v.app.session.is_none())
+                                    {
+                                        w.remove_window();
+                                        return;
+                                    }
+                                    if minimized && alert {
+                                        tray::show(hwnd);
+                                    }
                                     if redraw && w.is_visible() && !minimized {
                                         w.refresh();
                                     }
@@ -382,7 +466,9 @@ fn main() {
         );
         cx.spawn(async move |cx| {
             open.await.expect("Ion window");
-            if !with_state(|v| v.app.prefs.0[1]) {
+            if start_in_tray {
+                updater::handoff::startup_ready();
+            } else {
                 cx.update(|cx| cx.activate(true));
             }
         })
