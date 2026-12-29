@@ -436,9 +436,7 @@ fn main() {
                                         };
                                         (
                                             changed || updates || sample && !a.rendering,
-                                            guarded
-                                                && a.session.is_none()
-                                                && a.notice.contains("unverified"),
+                                            guarded && a.session.is_none() && a.restore_uncertain(),
                                         )
                                     });
                                     if with_state(|v| v.app.exit_pending && v.app.session.is_none())

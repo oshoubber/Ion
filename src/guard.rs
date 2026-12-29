@@ -63,6 +63,20 @@ pub struct Session {
     pub verified: Option<[u8; 32]>,
 }
 impl Session {
+    #[cfg(test)]
+    pub fn failed_for_test(message: &str) -> Self {
+        let (send, _) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        tx.send(format!("end {message}")).unwrap();
+        Self {
+            send,
+            events,
+            until: None,
+            kept: false,
+            automatic: false,
+            verified: None,
+        }
+    }
     pub fn launch(b: &Board, d: &Draft, dry: bool) -> Fallible<Self> {
         Self::start(b, d, dry, false)
     }
@@ -202,7 +216,7 @@ impl Lease {
         tmp[1..9].copy_from_slice(&self.b.layout.mask);
         // The driver returns this exact versioned 9248-byte table. Only modify the delta words.
         unsafe { self.c.api(0x0733E009, &mut tmp) }?;
-        let read = self.c.read::<2312>(0x23F1B133, 1, Some(&tmp))?;
+        let read = self.c.read::<2312>(0x23F1B133, 1, Some(t))?;
         if &read != t {
             return Err("Curve verification failed".into());
         }
@@ -381,10 +395,62 @@ impl Watch {
         Ok(false)
     }
 }
+// Offset readback and the live curve come from different driver calls. Only
+// wait for bins that still show their old frequency after an exact table
+// readback. Never repeat a write or accept a different table or voltage grid.
+fn verify_bins(
+    before: &[(i32, i32)],
+    expected: &[(i32, i32)],
+    mut read: impl FnMut() -> Fallible<Vec<(i32, i32)>>,
+    mut settle: impl FnMut() -> Fallible<()>,
+    allow_settle: bool,
+) -> Fallible<()> {
+    for attempt in 0..=3 {
+        let actual = read()?;
+        if actual.len() != expected.len() || before.len() != expected.len() {
+            return Err("The number of voltage points changed.".into());
+        }
+        let mut largest = 0;
+        let mut detail = None;
+        let mut stale = true;
+        for ((&(x, y), &(mv, goal)), &(prior_x, old)) in actual.iter().zip(expected).zip(before) {
+            if x != mv || x != prior_x {
+                return Err("The driver changed the voltage grid.".into());
+            }
+            let diff = y.abs_diff(goal);
+            if diff > CURVE_TOLERANCE_MHZ as u32 {
+                stale &= y == old;
+                if diff > largest {
+                    largest = diff;
+                    detail = Some((x, goal, y));
+                }
+            }
+        }
+        let Some((mv, requested, got)) = detail else {
+            return Ok(());
+        };
+        if !allow_settle || !stale || attempt == 3 {
+            return Err(format!(
+                "V/F at {mv} mV · requested {requested} MHz, driver reported {got} MHz."
+            ));
+        }
+        settle()?;
+    }
+    unreachable!()
+}
 impl Lease {
     // Verify the actual V/F bins as well as the requested offset words. A
     // matching API return code alone does not establish that the curve took.
     fn verify(&self, d: &Draft, t: &[i32; 2312], restoring: bool) -> Fallible<()> {
+        self.verify_state(d, t, restoring, false)
+    }
+    fn verify_state(
+        &self,
+        d: &Draft,
+        t: &[i32; 2312],
+        restoring: bool,
+        after_write: bool,
+    ) -> Fallible<()> {
         if self.sim {
             return Ok(());
         }
@@ -405,34 +471,42 @@ impl Lease {
         if caps.boost_readable && self.c.read::<10>(0x9DF23CA1, 1, None)?[1] != d.v[VOLT] {
             return Err("Voltage boost changed".into());
         }
-        if caps.curve {
-            let snapshot = crate::curve_layout::Snapshot::read(&self.c, self.b.layout.arch)
-                .map_err(String::from)?;
-            if snapshot.layout != self.b.layout || snapshot.table.as_ref() != t {
-                return Err("Driver curve layout or offsets changed".into());
-            }
-            let actual = snapshot.base;
-            if actual.len() != self.b.base.len()
-                || actual
-                    .iter()
-                    .zip(&self.b.base)
-                    .any(|(&(x, y), &(old_x, old_y))| {
-                        let expected = if restoring {
-                            old_y
-                        } else {
-                            self.b.freq(d, old_x)
-                        };
-                        x != old_x || (y - expected).abs() > 15
-                    })
-            {
-                return Err("Driver V/F curve differs from requested settings".into());
-            }
-        }
         if self.b.fans != 0 {
             let target = if d.mode == 0 { 0 } else { self.target };
             if !fan_readback(&self.c.fans()?.2, self.b.fans, target) {
                 return Err("GPU fan count or control changed".into());
             }
+        }
+        if caps.curve {
+            let expected: Vec<_> = self
+                .b
+                .base
+                .iter()
+                .map(|&(x, y)| (x, if restoring { y } else { self.b.freq(d, x) }))
+                .collect();
+            verify_bins(
+                &self.b.base,
+                &expected,
+                || {
+                    let snapshot = crate::curve_layout::Snapshot::read(&self.c, self.b.layout.arch)
+                        .map_err(String::from)?;
+                    if snapshot.layout != self.b.layout || snapshot.table.as_ref() != t {
+                        return Err("Driver curve layout or offsets changed".into());
+                    }
+                    Ok(snapshot.base)
+                },
+                || {
+                    thread::sleep(Duration::from_millis(50));
+                    let sample = self.c.sample();
+                    if !matches!(sample.val[3], Some(temp) if temp>0 && temp<d.v[TEMP])
+                        || (caps.voltage_sensor && sample.val[2].is_none())
+                    {
+                        return Err("Temperature cutoff or sensor lost".into());
+                    }
+                    Ok(())
+                },
+                after_write && self.table,
+            )?;
         }
         Ok(())
     }
@@ -455,9 +529,11 @@ fn monitor(
     if !l.sim && l.b.caps.voltage_sensor && initial.val[2].is_none() {
         return Err("Voltage sensor unavailable".into());
     }
-    l.verify(&l.b.initial, &l.b.table, true)?;
-    l.apply(d, t, temp)?;
-    l.verify(d, t, false)?;
+    l.verify(&l.b.initial, &l.b.table, true)
+        .map_err(|e| format!("Before applying · {e}"))?;
+    l.apply(d, t, temp).map_err(|e| format!("Applying · {e}"))?;
+    l.verify_state(d, t, false, true)
+        .map_err(|e| format!("Verifying · {e}"))?;
     let start = Instant::now();
     let mut pulse = start;
     let mut last = start;
@@ -542,8 +618,11 @@ fn run(
     let b = Board::read(&c)?;
     let draft = crate::storage::unpack(&encoded, &b)?;
     let t = b.plan(&draft)?;
-    if b.signature != sig || key(&t) != expected {
-        return Err("GPU settings changed. Reopen Ion before applying.".into());
+    if b.signature != sig {
+        return Err("GPU settings changed during approval. Reopen Ion to refresh.".into());
+    }
+    if key(&t) != expected {
+        return Err("Driver plan changed during approval. Reopen Ion to refresh.".into());
     }
     if automatic {
         crate::startup::begin(&b, &draft)?
@@ -596,6 +675,8 @@ fn run(
                 "end {reason} · {}",
                 if sim {
                     "Simulation finished"
+                } else if !touched {
+                    "No settings written"
                 } else {
                     "Original settings retained or restored"
                 }
@@ -611,6 +692,79 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_initial_read_can_wait_for_the_original_clock() {
+        let before = [(700, 480), (725, 480)];
+        let expected = [(700, 434), (725, 434)];
+        let mut samples = [before, [(700, 435), (725, 449)]].into_iter();
+        let mut waits = 0;
+        verify_bins(
+            &before,
+            &expected,
+            || Ok(samples.next().unwrap().to_vec()),
+            || {
+                waits += 1;
+                Ok(())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(waits, 1);
+        let error = verify_bins(
+            &before,
+            &expected,
+            || Ok(before.to_vec()),
+            || panic!("No grace period in an active trial"),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("700 mV") && error.contains("434 MHz") && error.contains("480 MHz"));
+        let mut waits = 0;
+        assert!(
+            verify_bins(
+                &before,
+                &expected,
+                || Ok(before.to_vec()),
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(waits, 3);
+    }
+    #[test]
+    fn unexpected_curve_changes_never_get_a_grace_period() {
+        let before = [(700, 480), (725, 480)];
+        let expected = [(700, 434), (725, 434)];
+        for v in [
+            vec![(700, 480), (725, 450)],
+            vec![(700, 434), (720, 434)],
+            vec![(700, 434)],
+        ] {
+            assert!(
+                verify_bins(
+                    &before,
+                    &expected,
+                    || Ok(v.clone()),
+                    || panic!("Unexpected retry"),
+                    true
+                )
+                .is_err()
+            );
+        }
+        let message = verify_bins(
+            &before,
+            &expected,
+            || Ok(before.to_vec()),
+            || Err("Sensor lost".into()),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(message, "Sensor lost");
+    }
     #[test]
     fn verify_all_fans_on_keep_and_rollback() {
         assert!(fan_readback(&[(1, 40), (1, 41)], 2, 40));

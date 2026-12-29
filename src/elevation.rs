@@ -50,7 +50,34 @@ fn server(name: &str) -> Fallible<File> {
     }
     Ok(unsafe { File::from_raw_handle(h) })
 }
-fn connect(pipe: &File, child: u32) -> Fallible<()> {
+
+// No pipe is trusted yet, so report startup failures through the child
+// process handle. Use Ion-specific codes to distinguish Windows exit codes.
+const NO_ADMIN: i32 = 0x494f_0001;
+const INVALID_REQUEST: i32 = 0x494f_0002;
+const UNVERIFIED_EDITOR: i32 = 0x494f_0003;
+const OPEN_CHANNEL: i32 = 0x494f_0004;
+const UNVERIFIED_CHANNEL: i32 = 0x494f_0005;
+
+fn startup_error(code: u32) -> String {
+    match code as i32 {
+        NO_ADMIN => "Windows did not grant the trial guard administrator rights.",
+        INVALID_REQUEST => "The trial guard received an invalid launch request.",
+        UNVERIFIED_EDITOR => "The trial guard could not verify the Ion executable.",
+        OPEN_CHANNEL => "The trial guard could not open Ion’s local connection.",
+        UNVERIFIED_CHANNEL => "The trial guard could not verify Ion’s local connection.",
+        _ => return format!("The trial guard stopped before connecting (0x{code:08X})."),
+    }
+    .into()
+}
+
+fn connect(pipe: &File, process: &impl AsRawHandle) -> Fallible<()> {
+    // SAFETY: the caller keeps the process handle alive throughout the handshake.
+    let handle = process.as_raw_handle();
+    let child = unsafe { GetProcessId(handle) };
+    if child == 0 {
+        return Err("Trial guard unavailable".into());
+    }
     let h = pipe.as_raw_handle();
     let until = Instant::now() + Duration::from_secs(8);
     loop {
@@ -70,7 +97,19 @@ fn connect(pipe: &File, child: u32) -> Fallible<()> {
         if Instant::now() > until {
             return Err("Timed out connecting to the trial guard".into());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        // A rejected connection can leave the other end waiting on a pipe
+        // that will never open. Wait only on the process we actually started.
+        match unsafe { WaitForSingleObject(handle, 20) } {
+            WAIT_TIMEOUT => (),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(handle, &mut code) } != 0 {
+                    return Err(startup_error(code));
+                }
+                return Err("The trial guard stopped before connecting.".into());
+            }
+            _ => return Err("Could not check the trial guard process.".into()),
+        }
     }
 }
 
@@ -113,23 +152,19 @@ pub fn launch() -> Fallible<(File, File)> {
         return Err("Missing trial process".into());
     }
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) };
-    let pid = unsafe { GetProcessId(process.as_raw_handle()) };
-    if pid == 0 {
-        return Err("Trial guard unavailable".into());
-    }
-    connect(&send, pid)?;
-    connect(&recv, pid)?;
+    connect(&send, &process)?;
+    connect(&recv, &process)?;
     Ok((send, recv))
 }
 
-fn client(token: &str, parent: u32) -> Fallible<(File, File)> {
+fn client(token: &str, parent: u32) -> Result<(File, File), i32> {
     use std::os::windows::ffi::OsStringExt;
     if token.len() != 32 || !token.bytes().all(|v| v.is_ascii_hexdigit()) || parent == 0 {
-        return Err("Invalid trial channel".into());
+        return Err(INVALID_REQUEST);
     }
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
     if handle.is_null() {
-        return Err("Editor unavailable".into());
+        return Err(UNVERIFIED_EDITOR);
     }
     let process = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut buf = vec![0u16; 32768];
@@ -137,24 +172,24 @@ fn client(token: &str, parent: u32) -> Fallible<(File, File)> {
     if unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, buf.as_mut_ptr(), &mut len) }
         == 0
     {
-        return Err("Cannot verify editor".into());
+        return Err(UNVERIFIED_EDITOR);
     }
     let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
-    if std::env::current_exe().map_err(|e| e.to_string())? != path {
-        return Err("Unexpected editor executable".into());
+    if std::env::current_exe().map_err(|_| UNVERIFIED_EDITOR)? != path {
+        return Err(UNVERIFIED_EDITOR);
     }
-    let open = |channel: &str, read: bool| -> Fallible<File> {
+    let open = |channel: &str, read: bool| -> Result<File, i32> {
         let file = OpenOptions::new()
             .read(read)
             .write(!read)
             .security_qos_flags(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT)
             .open(name(token, channel))
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| OPEN_CHANNEL)?;
         let mut owner = 0;
         if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut owner) } == 0
             || owner != parent
         {
-            return Err("Unexpected editor channel".into());
+            return Err(UNVERIFIED_CHANNEL);
         }
         Ok(file)
     };
@@ -163,16 +198,17 @@ fn client(token: &str, parent: u32) -> Fallible<(File, File)> {
 
 pub fn serve() {
     if needed() || cfg!(feature = "rehearsal") {
-        return;
+        std::process::exit(NO_ADMIN);
     }
     let mut args = std::env::args().skip(2);
     let Some(pid) = args.next().and_then(|a| a.parse().ok()) else {
-        return;
+        std::process::exit(INVALID_REQUEST);
     };
-    let Some(token) = args.next() else { return };
-    if let Ok((input, output)) = client(&token, pid) {
-        crate::guard::serve(false, true, input, output);
-    }
+    let Some(token) = args.next() else {
+        std::process::exit(INVALID_REQUEST);
+    };
+    let (input, output) = client(&token, pid).unwrap_or_else(|code| std::process::exit(code));
+    crate::guard::serve(false, true, input, output);
 }
 
 #[cfg(test)]
@@ -184,8 +220,17 @@ fn duplex_trial_channels() {
     let mut send = server(&name(&token, "in")).unwrap();
     let mut recv = server(&name(&token, "out")).unwrap();
     let (mut input, mut output) = client(&token, pid).unwrap();
-    connect(&send, pid).unwrap();
-    connect(&recv, pid).unwrap();
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    assert!(!handle.is_null());
+    let me = unsafe { OwnedHandle::from_raw_handle(handle) };
+    connect(&send, &me).unwrap();
+    connect(&recv, &me).unwrap();
     send.write_all(b"beat\n").unwrap();
     let mut msg = [0; 5];
     input.read_exact(&mut msg).unwrap();
@@ -194,6 +239,41 @@ fn duplex_trial_channels() {
     recv.read_exact(&mut msg).unwrap();
     assert_eq!(&msg, b"kept\n");
     assert!(client("../invalid", pid).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn early_guard_exit_reports_the_rejected_handshake() {
+    const CHILD: &str = "ION_TEST_REJECTED_HANDSHAKE";
+    if std::env::var_os(CHILD).is_some() {
+        let code = client("invalid", std::process::id()).unwrap_err();
+        std::process::exit(code);
+    }
+    let pipe = server(&name(&format!("{:032x}", std::process::id()), "rejected")).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "elevation::early_guard_exit_reports_the_rejected_handshake",
+        ])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    let failure = connect(&pipe, &child).unwrap_err();
+    assert_eq!(child.wait().unwrap().code(), Some(INVALID_REQUEST));
+    assert_eq!(
+        failure,
+        "The trial guard received an invalid launch request."
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_guard_exit_preserves_the_windows_status() {
+    assert!(startup_error(0xc000_0005).contains("0xC0000005"));
+    assert_ne!(
+        startup_error(OPEN_CHANNEL as u32),
+        startup_error(UNVERIFIED_EDITOR as u32)
+    );
 }
 
 #[cfg(test)]
@@ -225,8 +305,8 @@ fn trial_transport() {
         .env(PARENT, pid.to_string())
         .spawn()
         .unwrap();
-    connect(&send, child.id()).unwrap();
-    connect(&recv, child.id()).unwrap();
+    connect(&send, &child).unwrap();
+    connect(&recv, &child).unwrap();
     let mut lines = BufReader::new(recv).lines();
     writeln!(
         send,

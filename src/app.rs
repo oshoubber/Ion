@@ -71,6 +71,7 @@ pub enum Modal {
     Startup,
     Review,
     Trial,
+    TrialError,
     Overwrite,
     Replace,
     Quit,
@@ -86,9 +87,18 @@ enum Feed {
     Adapter(String, String),
     Board(Box<Board>),
     Capture(crate::gpu::Fallible<Box<Board>>),
+    Reviewed(u64, crate::gpu::Fallible<Box<Reviewed>>),
     Current(Option<Vec<(i32, i32)>>),
     Problem(String),
     Sample(Sample, bool),
+}
+pub struct Reviewed {
+    pub board: Box<Board>,
+    pub draft: Draft,
+}
+enum ReadRequest {
+    Capture,
+    Review(u64, Box<Board>, Draft),
 }
 pub struct Anim {
     pub selected: f32,
@@ -175,6 +185,9 @@ pub struct App {
     pub notice: String,
     pub notice_time: Instant,
     pub session: Option<Session>,
+    pub reviewed: Option<Box<Reviewed>>,
+    review_id: u64,
+    pub trial_error: Option<String>,
     pub exit_pending: bool,
     pub startup_slot: Option<usize>,
     pub eligible: Option<crate::startup::Permit>,
@@ -192,7 +205,7 @@ pub struct App {
     pub width: f32,
     pub height: f32,
     rx: Receiver<Feed>,
-    capture_tx: mpsc::SyncSender<()>,
+    capture_tx: mpsc::SyncSender<ReadRequest>,
     capture_pending: Option<(usize, Draft)>,
     pub stale: Instant,
     pub ready: bool,
@@ -200,7 +213,7 @@ pub struct App {
     pub panel_out: bool,
     pub panel_alpha: f32,
 }
-fn feed(window: isize, capture_rx: Receiver<()>) -> Receiver<Feed> {
+fn feed(window: isize, capture_rx: Receiver<ReadRequest>) -> Receiver<Feed> {
     let (tx, rx) = mpsc::sync_channel(4);
     std::thread::spawn(move || {
         let push = |msg| {
@@ -235,9 +248,24 @@ fn feed(window: isize, capture_rx: Receiver<()>) -> Receiver<Feed> {
         let mut conflict_due = false;
         for n in 0u32.. {
             let at = Instant::now();
-            if capture_rx.try_recv().is_ok() && !push(Feed::Capture(Board::read(&c).map(Box::new)))
-            {
-                break;
+            if let Ok(request) = capture_rx.try_recv() {
+                let snapshot = Board::read(&c).map(Box::new);
+                let reply = match request {
+                    ReadRequest::Capture => Feed::Capture(snapshot),
+                    ReadRequest::Review(id, original, draft) => {
+                        blocked = guard::conflict();
+                        Feed::Reviewed(
+                            id,
+                            snapshot.and_then(|board| {
+                                let draft = original.review_draft(&board, &draft)?;
+                                Ok(Box::new(Reviewed { board, draft }))
+                            }),
+                        )
+                    }
+                };
+                if !push(reply) {
+                    break;
+                }
             }
             let visible = !crate::tray::inactive(HWND(window as _));
             // Defer the editor-only process list while hidden. The independent
@@ -355,6 +383,9 @@ impl App {
             notice: String::new(),
             notice_time: t,
             session: None,
+            reviewed: None,
+            review_id: 0,
+            trial_error: None,
             exit_pending: false,
             dry: storage::rehearsal(),
             last: t,
@@ -397,6 +428,7 @@ impl App {
                     self.board = Some(b);
                     self.problem.clear()
                 }
+                Feed::Reviewed(id, result) => self.finish_review(id, result),
                 Feed::Capture(result) => {
                     let Some((slot, draft)) = self.capture_pending.take() else {
                         continue;
@@ -457,6 +489,7 @@ impl App {
     fn start_profile(&mut self) -> crate::gpu::Fallible<()> {
         if self.dry
             || !self.prefs.0[0]
+            || self.restore_uncertain()
             || !self.ready
             || self.sample.val[2].is_none()
             || self.sample.val[3].is_none()
@@ -506,6 +539,44 @@ impl App {
             }
         }
     }
+    pub fn restore_uncertain(&self) -> bool {
+        self.trial_error
+            .as_deref()
+            .is_some_and(|s| s.contains("unverified"))
+    }
+    fn trial_failed(&mut self, message: String) {
+        self.eligible = None;
+        self.trial_error = Some(message);
+        self.down = Id::None;
+        self.input = None;
+        self.open(Modal::TrialError);
+        if self.restore_uncertain() {
+            self.exit_pending = false;
+        }
+    }
+    fn finish_review(&mut self, id: u64, result: crate::gpu::Fallible<Box<Reviewed>>) {
+        if self.review_id != id || self.modal != Some(Modal::Review) || self.panel_out {
+            return;
+        }
+        match result {
+            Ok(reviewed) => self.reviewed = Some(reviewed),
+            Err(e) => self.trial_failed(format!("Before approval · {e}")),
+        }
+    }
+    fn begin_review(&mut self) {
+        self.review_id = self.review_id.wrapping_add(1);
+        let request = ReadRequest::Review(
+            self.review_id,
+            Box::new(self.b().clone()),
+            self.e().d.clone(),
+        );
+        self.open(Modal::Review);
+        if self.capture_tx.try_send(request).is_err() {
+            self.trial_failed(
+                "Could not read the GPU. Wait a moment and check the connection.".into(),
+            );
+        }
+    }
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         if self.stale.elapsed().as_secs() > 4 && self.ready {
@@ -523,6 +594,10 @@ impl App {
         }
         if !self.ready && self.capture_pending.take().is_some() {
             self.say("GPU connection lost. Profile not saved.");
+        }
+        if !self.ready && self.modal == Some(Modal::Review) && !self.panel_out {
+            self.trial_failed("GPU connection lost before approval. Check the driver.".into());
+            changed = true;
         }
         if !self.notice.is_empty()
             && self.notice_time.elapsed().as_secs() > 5
@@ -588,9 +663,6 @@ impl App {
                     session.kept && !self.dry && !automatic && msg.starts_with("Session ended")
                 });
                 self.session = None;
-                if msg.contains("unverified") {
-                    self.exit_pending = false;
-                }
                 if self.modal == Some(Modal::Trial) {
                     self.panel_out = true;
                 }
@@ -603,7 +675,15 @@ impl App {
                         "Skipped. Check settings and tuners.".into()
                     };
                 }
-                if let Some(guarded) = verified {
+                if msg.contains("unverified")
+                    || (!automatic
+                        && !msg.starts_with("Session ended")
+                        && !msg.starts_with("Trial cancelled")
+                        && !msg.starts_with("Permission declined")
+                        && !msg.starts_with("Trial expired"))
+                {
+                    self.trial_failed(msg);
+                } else if let Some(guarded) = verified {
                     match crate::startup::Permit::verified(
                         self.slot,
                         self.b(),
@@ -945,6 +1025,7 @@ impl App {
     }
     fn open(&mut self, m: Modal) {
         self.dismiss_curve_tools();
+        self.reviewed = None;
         self.notice.clear();
         self.modal = Some(m);
         self.panel_out = false;
@@ -961,7 +1042,7 @@ impl App {
             if self.capture_pending.is_some() {
                 return;
             }
-            if !self.ready || self.capture_tx.try_send(()).is_err() {
+            if !self.ready || self.capture_tx.try_send(ReadRequest::Capture).is_err() {
                 self.say("Capture unavailable. Check the GPU connection.");
                 return;
             }
@@ -1070,6 +1151,9 @@ impl App {
         self.hover_time = Instant::now();
         if self.panel_out && self.modal.is_some() {
             return None;
+        }
+        if self.modal == Some(Modal::TrialError) && id == CopySupport {
+            return CopySupport;
         }
         if self.modal.is_some() && !matches!(id, Ok | Cancel) {
             return None;
@@ -1224,10 +1308,12 @@ impl App {
                 self.input = Some((i, self.val(i).to_string(), true));
             }
             Apply => {
-                if self.session.is_some() {
+                if self.session.is_some() || (!self.restore_uncertain() && !self.dirty()) {
                     return None;
                 }
-                if self.capture_pending.is_some() {
+                if self.restore_uncertain() {
+                    self.open(Modal::TrialError)
+                } else if self.capture_pending.is_some() {
                     self.say("Wait for the profile capture to finish.")
                 } else if self.startup_slot.is_some() && !self.dry {
                     self.say("Turn off startup tuning before starting a new trial.")
@@ -1238,7 +1324,7 @@ impl App {
                 } else if let Err(e) = self.b().plan(&self.e().d) {
                     self.say(e)
                 } else {
-                    self.open(Modal::Review)
+                    self.begin_review()
                 }
             }
             End => {
@@ -1252,6 +1338,7 @@ impl App {
                         s.signal("stop")
                     }
                 } else {
+                    self.reviewed = std::option::Option::None;
                     self.panel_out = true
                 }
             }
@@ -1273,15 +1360,33 @@ impl App {
                     Some(Modal::Quit) => return Close,
                     Some(Modal::Replace) => self.load(),
                     Some(Modal::Overwrite) => self.save(),
-                    Some(Modal::Review) => match Session::launch(self.b(), &self.e().d, self.dry) {
-                        Result::Ok(s) => {
-                            self.eligible = std::option::Option::None;
-                            self.session = Some(s);
-                            self.open(Modal::Trial);
+                    Some(Modal::Review) => {
+                        let Some(review) = self.reviewed.take() else {
+                            return None;
+                        };
+                        if !self.ready
+                            || (!self.dry && self.blocked)
+                            || self.restore_uncertain()
+                            || self.session.is_some()
+                            || self.e().d.serialize() != review.draft.serialize()
+                        {
+                            self.trial_failed(
+                                "Check the GPU connection, other tuners and draft before applying."
+                                    .into(),
+                            );
                             return None;
                         }
-                        Err(e) => self.say(e),
-                    },
+                        match Session::launch(&review.board, &review.draft, self.dry) {
+                            Result::Ok(s) => {
+                                self.eligible = std::option::Option::None;
+                                self.trial_error = std::option::Option::None;
+                                self.session = Some(s);
+                                self.open(Modal::Trial);
+                            }
+                            Err(e) => self.trial_failed(e),
+                        }
+                        return None;
+                    }
                     Some(Modal::Trial) => {
                         if let Some(s) = &mut self.session
                             && s.until.is_some()

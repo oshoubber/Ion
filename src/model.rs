@@ -11,6 +11,7 @@ pub const VOLT: usize = 4;
 pub const FAN: usize = 5;
 pub const X: usize = 6;
 pub const Y: usize = 7;
+pub const CURVE_TOLERANCE_MHZ: i32 = 15;
 
 pub const NAMES: [&str; 8] = [
     "Core offset",
@@ -205,7 +206,7 @@ impl Draft {
         })
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Stock {
     pub raw: Vec<(i32, i32)>,
     pub handles: Line,
@@ -573,6 +574,79 @@ impl Board {
         b.validate(&b.initial)?;
         Ok(b)
     }
+    /// Preflight a manual trial on a fresh snapshot. The guard still checks
+    /// that exact snapshot again after Windows grants access.
+    pub fn review_draft(&self, fresh: &Board, d: &Draft) -> Fallible<Draft> {
+        if self.uuid != fresh.uuid || self.name != fresh.name || self.driver != fresh.driver {
+            return Err("GPU or driver changed. Reopen Ion.".into());
+        }
+        if self.layout != fresh.layout
+            || !self
+                .base
+                .iter()
+                .map(|p| p.0)
+                .eq(fresh.base.iter().map(|p| p.0))
+        {
+            return Err("Voltage points or driver layout changed. Reopen Ion.".into());
+        }
+        if self.table != fresh.table || self.offsets != fresh.offsets {
+            return Err("GPU offsets changed. Check other tuners and reopen Ion.".into());
+        }
+        if self.power != fresh.power || self.watts != fresh.watts {
+            return Err("GPU power limit changed. Reopen Ion.".into());
+        }
+        if self.fans != fresh.fans
+            || self.caps != fresh.caps
+            || self.bounds != fresh.bounds
+            || self.initial.v != fresh.initial.v
+            || self.initial.mode != fresh.initial.mode
+            || self.initial.lines[1] != fresh.initial.lines[1]
+            || self.initial.stock != fresh.initial.stock
+            || self.initial.source != fresh.initial.source
+            || (self.base == fresh.base && self.initial.lines[0] != fresh.initial.lines[0])
+        {
+            return Err("GPU controls or limits changed. Reopen Ion.".into());
+        }
+        if d.stock && self.stock != fresh.stock {
+            return Err("Stock curve changed or unavailable. Reopen Ion.".into());
+        }
+
+        let requested = self.plan(d)?;
+        let mut candidate = d.clone();
+        if self.base != fresh.base {
+            let edits_curve = self.caps.curve
+                && (0..self.layout.count).any(|i| requested[delta(i)] != self.table[delta(i)]);
+            if !edits_curve
+                || self
+                    .base
+                    .iter()
+                    .zip(&fresh.base)
+                    .any(|(a, b)| a.1.abs_diff(b.1) > CURVE_TOLERANCE_MHZ as u32)
+            {
+                return Err("GPU curve shifted. Reopen Ion and review the curve.".into());
+            }
+            // Bind implicit edits to their ORIGINAL driver bins. Recomputing
+            // their offsets against the new frequencies would change the tune.
+            if !d.stock && d.source.is_none() {
+                candidate.source = Some(std::sync::Arc::new(Capture::from_board(self)));
+            }
+        }
+
+        // Recreate the guard's view, including the sparse handles reconstructed
+        // from a protected capture. Neither a changed offset nor a changed
+        // frequency between handles is an acceptable result of preflight.
+        let reviewed = crate::storage::unpack(&crate::storage::pack(&candidate)?, fresh)?;
+        if reviewed.serialize() != d.serialize()
+            || fresh.plan(&reviewed)? != requested
+            || self
+                .base
+                .iter()
+                .any(|&(x, _)| self.freq(d, x) != fresh.freq(&reviewed, x))
+        {
+            return Err("The draft no longer matches the driver. Reopen Ion.".into());
+        }
+        Ok(reviewed)
+    }
     pub fn freq(&self, d: &Draft, x: i32) -> i32 {
         let p = &d.lines[0].points;
         let j = p.partition_point(|p| p.0 < x);
@@ -610,7 +684,15 @@ impl Board {
                 if handles.points.windows(2).any(|q| q == &p[j - 1..=j]) {
                     return y + dl;
                 }
-                if a != b && yr > yl && !handles.points.iter().any(|v| v.0 > l && v.0 < r) {
+                // A handle moved along a plateau should not turn the driver
+                // step leading into it into a long linear ramp. Removing a
+                // genuine interior bend still makes a straight segment.
+                if a != b
+                    && yr > yl
+                    && !handles.points.iter().any(|&(mv, _)| {
+                        mv > l && mv < r && base(mv).is_none_or(|y| y != yl && y != yr)
+                    })
+                {
                     // Map the original monotone rise to the edited interval. A
                     // linear delta can introduce dips across equal driver bins.
                     return a
@@ -620,6 +702,21 @@ impl Board {
             }
         }
         d.lines[0].at(x) + d.v[CORE]
+    }
+    pub fn curve_change(&self, d: &Draft) -> Option<(usize, i32, i32)> {
+        let mut changes = self.base.iter().filter_map(|&(x, old)| {
+            let delta = self.freq(d, x) - old;
+            (delta != 0).then_some((x, delta))
+        });
+        let (mut mv, mut largest) = changes.next()?;
+        let mut count = 1;
+        for (x, delta) in changes {
+            count += 1;
+            if delta.abs() > largest.abs() {
+                (mv, largest) = (x, delta);
+            }
+        }
+        Some((count, mv, largest))
     }
     pub fn validate(&self, d: &Draft) -> Fallible<()> {
         if d.stock && d.source.is_some() {

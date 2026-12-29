@@ -82,6 +82,129 @@ fn unmodified_driver_steps_are_bit_exact() {
         assert_eq!(b.freq(&b.initial, x), y);
     }
 }
+
+fn shifted_curve(b: &Board, mhz: i32) -> Board {
+    let mut fresh = b.clone();
+    for point in &mut fresh.base {
+        point.1 += mhz;
+    }
+    let mut capture = Capture::from_board(&fresh);
+    capture.prepare(&fresh).unwrap();
+    fresh.initial.lines[0] = capture.handles;
+    fresh
+}
+
+#[test]
+fn review_preserves_the_exact_manual_curve_through_the_guard_transport() {
+    let mut b = shifted_curve(&fixture(), 0);
+    b.layout.arch = 0x170;
+    b.layout.memory_pair = None;
+    b.caps.memory = false;
+    b.caps.fan = false;
+    b.caps.boost = false;
+    let mut d = b.initial.clone();
+    let i = d.lines[0].nearest(895);
+    d.lines[0].change(i, 895, 2707);
+    let original = b.plan(&d).unwrap();
+    assert_ne!(original, b.table);
+    assert_eq!(b.review_draft(&b, &d).unwrap(), d);
+    for drift in [-15, 15] {
+        let fresh = shifted_curve(&b, drift);
+        let reviewed = b.review_draft(&fresh, &d).unwrap();
+        assert!(d.source.is_none());
+        assert_eq!(reviewed.source.as_deref().unwrap().raw, b.base);
+        let wire = crate::storage::pack(&reviewed).unwrap();
+        let decoded = crate::storage::unpack(&wire, &fresh).unwrap();
+        assert_eq!(decoded.serialize(), d.serialize());
+        assert_eq!(fresh.plan(&decoded).unwrap(), original);
+        for &(x, _) in &b.base {
+            assert_eq!(fresh.freq(&decoded, x), b.freq(&d, x));
+        }
+    }
+    for drift in [-16, 16] {
+        assert!(b.review_draft(&shifted_curve(&b, drift), &d).is_err());
+    }
+    let mut power = b.initial.clone();
+    power.v[POWER] = 90;
+    assert!(b.review_draft(&shifted_curve(&b, 1), &power).is_err());
+}
+
+#[test]
+fn review_rejects_changed_hardware_controls_and_untouched_table_words() {
+    let b = fixture();
+    let mut d = b.initial.clone();
+    d.lines[0].points[3].1 -= 15;
+    let reject = |change: fn(&mut Board)| {
+        let mut fresh = b.clone();
+        change(&mut fresh);
+        assert!(b.review_draft(&fresh, &d).is_err());
+    };
+    reject(|b| b.uuid.push('x'));
+    reject(|b| b.driver.push('x'));
+    reject(|b| b.layout.mask[0] ^= 1);
+    reject(|b| b.layout.memory_pair = None);
+    reject(|b| b.table[1] ^= 1);
+    reject(|b| b.table[2311] += 1);
+    reject(|b| b.offsets[0] += 1);
+    reject(|b| b.base[4].0 += 1);
+    reject(|b| b.base[4].1 += 16);
+    reject(|b| b.power -= 1);
+    reject(|b| b.watts -= 1);
+    reject(|b| b.fans -= 1);
+    reject(|b| b.caps.fan = false);
+    reject(|b| b.bounds[POWER].0 += 1);
+    reject(|b| b.initial.v[POWER] -= 1);
+    reject(|b| b.initial.lines[1].points[1].1 += 1);
+}
+
+#[test]
+fn review_requires_the_stock_reference_when_used() {
+    let mut b = fixture();
+    b.stock = Some(Stock {
+        raw: b.base.clone(),
+        handles: b.initial.lines[0].clone(),
+    });
+    let mut stock = b.initial.clone();
+    stock.stock = true;
+    assert_eq!(b.review_draft(&b, &stock).unwrap(), stock);
+    let mut fresh = b.clone();
+    fresh.stock.as_mut().unwrap().raw[4].1 += 1;
+    assert!(b.review_draft(&fresh, &stock).is_err());
+    fresh.stock = None;
+    assert!(b.review_draft(&fresh, &stock).is_err());
+    assert_eq!(b.review_draft(&fresh, &b.initial).unwrap(), b.initial);
+}
+
+#[test]
+fn moving_a_low_clock_handle_preserves_the_preceding_driver_step() {
+    let mut b = fixture();
+    b.base = vec![
+        (695, 180),
+        (700, 480),
+        (710, 480),
+        (715, 480),
+        (720, 480),
+        (725, 480),
+        (735, 480),
+        (790, 480),
+        (795, 517),
+    ];
+    b.initial.lines[0].points = vec![b.base[0], b.base[4], b.base[7], b.base[8]];
+    let mut draft = b.initial.clone();
+    draft.lines[0].change(1, 725, 434);
+    let plan = b.plan(&draft).unwrap();
+    for (i, &(x, old)) in b.base.iter().enumerate() {
+        let y = b.freq(&draft, x);
+        assert!((old - 46..=old).contains(&y), "{x} mV requested {y} MHz");
+        assert_eq!(plan[22 + i * 9], b.offsets[i] + (y - old) * 1000);
+    }
+    assert_eq!(b.freq(&draft, 700), 434);
+    assert_eq!(b.freq(&draft, 725), 434);
+    assert_eq!(b.curve_change(&draft), Some((6, 700, -46)));
+    draft.lines[0].change(1, 725, 480);
+    assert_eq!(b.curve_change(&draft), None);
+    assert_eq!(b.plan(&draft).unwrap(), b.table);
+}
 #[test]
 fn preserve_bends_when_lowering_plateau() {
     let b = fixture();
@@ -409,6 +532,46 @@ fn pointer_pace_is_uniform_across_the_window_and_returns_to_idle() {
     );
 }
 
+#[test]
+#[ignore = "Uses the local read-only NVIDIA monitor and an isolated test editor"]
+fn failed_trial_preserves_draft_and_requires_an_explicit_dismissal() {
+    use crate::app::{App, Edit, Id, Modal};
+    let mut a = App::new(Default::default(), crate::storage::Prefs::read());
+    let b = fixture();
+    let mut d = b.initial.clone();
+    d.lines[0].points[3].1 -= 15;
+    a.edit = Some(Edit {
+        d: d.clone(),
+        selected: [3, 0],
+        samples: vec![],
+    });
+    a.board = Some(Box::new(b));
+    a.modal = Some(Modal::Trial);
+    let detail = "Verifying · V/F at 725 mV · requested 434 MHz, driver reported 480 MHz. · Original settings retained or restored";
+    a.session = Some(crate::guard::Session::failed_for_test(detail));
+    assert!(a.tick());
+    assert!(a.session.is_none() && a.modal == Some(Modal::TrialError));
+    a.notice_time -= std::time::Duration::from_secs(30);
+    a.tick();
+    assert_eq!(a.action(Id::Apply), Id::None);
+    assert_eq!(a.action(Id::CopySupport), Id::CopySupport);
+    assert!(a.gpu_report().contains(detail));
+    assert!(a.modal == Some(Modal::TrialError) && !a.panel_out);
+    assert_eq!(a.e().d, d);
+    assert_eq!(a.key(27, false, false), Id::None);
+    assert!(a.panel_out && a.session.is_none());
+    a.modal = Some(Modal::Trial);
+    a.panel_out = false;
+    a.exit_pending = true;
+    a.session = Some(crate::guard::Session::failed_for_test(
+        "Restore unverified. Check fans.",
+    ));
+    a.tick();
+    assert!(a.restore_uncertain() && !a.exit_pending);
+    a.modal = None;
+    a.action(Id::Apply);
+    assert!(a.modal == Some(Modal::TrialError) && a.session.is_none());
+}
 #[test]
 #[ignore = "Uses the local NVIDIA reader and a temporary settings directory"]
 fn editor_stock_undo_redo() {

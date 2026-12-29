@@ -151,7 +151,12 @@ impl App {
             if self.panel_alpha <= 0. && self.panel_out {
                 self.modal = None;
                 self.panel_out = false;
-                self.focus = Id::None;
+                self.focus = if matches!(modal, Modal::TrialError | Modal::Review) && self.page == 0
+                {
+                    Id::Apply
+                } else {
+                    Id::None
+                };
                 moving = true
             }
         } else {
@@ -984,7 +989,9 @@ impl App {
                 "Lock all profiles"
             },
         );
-        let status = if live {
+        let status = if self.restore_uncertain() {
+            "Check GPU"
+        } else if live {
             "Session active"
         } else if self.dirty() {
             "Draft changes"
@@ -1027,16 +1034,30 @@ impl App {
             if live { Id::End } else { Id::Apply },
             if live {
                 "End session"
+            } else if self.restore_uncertain() {
+                "Details"
             } else if self.dry {
                 "Rehearse"
             } else {
                 "Apply"
             },
-            if live { "undo" } else { "check" },
-            PRIMARY,
-            live || self.dirty(),
+            if live {
+                "undo"
+            } else if self.restore_uncertain() {
+                ""
+            } else {
+                "check"
+            },
+            if self.restore_uncertain() {
+                PILL
+            } else {
+                PRIMARY
+            },
+            live || self.dirty() || self.restore_uncertain(),
             if live {
                 "Restore pre-session settings"
+            } else if self.restore_uncertain() {
+                "Check the last recovery result before tuning again"
             } else {
                 "Review changes and start a 15-second trial"
             },
@@ -1958,10 +1979,15 @@ impl App {
             .board
             .as_ref()
             .map_or_else(|| self.problem.clone(), |b| b.support_summary());
-        format!(
+        let mut report = format!(
             "Ion {} · {name} · Driver {driver}\n{state}",
             env!("CARGO_PKG_VERSION")
-        )
+        );
+        if let Some(error) = &self.trial_error {
+            report.push_str("\nLast trial · ");
+            report.push_str(error);
+        }
+        report
     }
     fn system(&mut self, p: &Paint) {
         self.title(p, "System information");
@@ -1994,7 +2020,7 @@ impl App {
                     "",
                     PILL,
                     true,
-                    "Copy model, driver and available controls without device IDs",
+                    "Copy GPU support and the last trial error without device IDs",
                 );
             }
             let labels = if i == 0 {
@@ -2284,7 +2310,8 @@ impl App {
     fn dialog(&mut self, p: &Paint, m: Modal) {
         let t = eased(self.panel_alpha);
         let trial = m == Modal::Trial;
-        let review = matches!(m, Modal::Review | Modal::Startup);
+        let review = matches!(m, Modal::Review | Modal::Startup | Modal::TrialError);
+        let checking = m == Modal::Review && self.reviewed.is_none();
         let h = if review { 345. } else { 245. };
         let b = r((self.width - 514.) * 0.5, (self.height - h) * 0.5, 514., h);
         p.fill(r(0., 0., self.width, self.height), 0., 0x020308, 0.68 * t);
@@ -2302,6 +2329,8 @@ impl App {
             Modal::Quit => "Discard this draft?".to_string(),
             Modal::Replace => "Replace this draft?".into(),
             Modal::Overwrite => format!("Overwrite profile {}?", self.slot + 1),
+            Modal::TrialError if self.restore_uncertain() => "Check your GPU settings".into(),
+            Modal::TrialError => "Trial stopped".into(),
             Modal::Review => {
                 if self.dry {
                     "Rehearse a trial?".into()
@@ -2318,6 +2347,42 @@ impl App {
         let y = b.y + 20.;
         p.text(r(x, y, w, 40.), &title, 22., true, INK, 0);
         let msg = match m {
+            Modal::TrialError => {
+                let error = self.trial_error.as_deref().unwrap_or_default();
+                let mut lines = Vec::new();
+                let mut line = String::new();
+                for word in error.split_whitespace() {
+                    let next = if line.is_empty() {
+                        word.to_owned()
+                    } else {
+                        format!("{line} {word}")
+                    };
+                    if p.text_width(&next, 14.5, false) > w {
+                        lines.push(line);
+                        line = word.to_owned();
+                    } else {
+                        line = next;
+                    }
+                }
+                lines.push(line);
+                if lines.len() > 4 {
+                    lines.truncate(3);
+                    lines.push("Copy details for the full error.".into());
+                }
+                lines.resize(4, String::new());
+                if self.restore_uncertain() {
+                    lines.push("Verify the clocks, power limit and fans before continuing.".into());
+                    lines.push("Tuning is paused until you reopen Ion.".into());
+                } else {
+                    lines.push("Your draft is still here.".into());
+                    lines.push(if error.contains("V/F at ") {
+                        "Undo the last edit or adjust the affected section.".into()
+                    } else {
+                        "Review it before starting another trial.".into()
+                    });
+                }
+                lines
+            }
             Modal::Startup => vec![
                 "Ion will apply this profile 10 seconds after launch".into(),
                 "at Windows sign-in without asking you to press Keep.".into(),
@@ -2360,22 +2425,20 @@ impl App {
                     limits.join("     "),
                     if !caps.curve {
                         "V/F curve unavailable".into()
-                    } else {
+                    } else if let Some((count, mv, delta)) = self.reviewed.as_ref().map_or_else(
+                        || self.b().curve_change(d),
+                        |review| review.board.curve_change(&review.draft),
+                    ) {
+                        let points = if count == 1 { "point" } else { "points" };
                         format!(
-                            "V/F curve   ·   {}    ·    {} handles",
-                            if d.lines[0] != self.b().initial.lines[0] {
-                                "Edited"
-                            } else if d.stock {
-                                "Stock"
-                            } else if d.source.is_some() {
-                                "Captured"
-                            } else {
-                                "Original"
-                            },
-                            d.lines[0].points.len()
+                            "V/F · {count} {points} changed  ·  largest {delta:+} MHz at {mv} mV"
                         )
+                    } else {
+                        "V/F frequencies unchanged".into()
                     },
-                    if !self.dry && crate::elevation::needed() {
+                    if checking {
+                        "Reading current GPU settings…".into()
+                    } else if !self.dry && crate::elevation::needed() {
                         "Windows will ask for permission for this trial.".into()
                     } else {
                         String::new()
@@ -2421,17 +2484,37 @@ impl App {
                 0,
             )
         }
-        self.btn(
-            p,
-            r(b.right() - 323., b.bottom() - 68., 120., 42.),
-            Id::Cancel,
-            if trial { "Revert" } else { "Cancel" },
-            "",
-            PILL,
-            true,
-            "Cancel",
-        );
+        if m == Modal::TrialError {
+            let copied = self.notice == "GPU support details copied";
+            self.btn(
+                p,
+                r(b.right() - 357., b.bottom() - 68., 154., 42.),
+                Id::CopySupport,
+                if copied { "Copied" } else { "Copy details" },
+                if copied { "check" } else { "restore" },
+                PILL,
+                true,
+                "Copy the error and GPU support details",
+            );
+        } else {
+            self.btn(
+                p,
+                r(b.right() - 323., b.bottom() - 68., 120., 42.),
+                Id::Cancel,
+                if trial && secs.is_some() {
+                    "Revert"
+                } else {
+                    "Cancel"
+                },
+                "",
+                PILL,
+                true,
+                "Cancel",
+            );
+        }
         let ok = match m {
+            Modal::TrialError => "Back to draft",
+            Modal::Review if checking => "Checking…",
             Modal::Startup => "Enable at sign-in",
             Modal::Review if !self.dry && crate::elevation::needed() => "Approve & test",
             Modal::Review => "Start trial",
@@ -2447,7 +2530,7 @@ impl App {
             ok,
             "",
             PRIMARY,
-            !trial || secs.is_some(),
+            !checking && (!trial || secs.is_some_and(|s| s > 0)),
             ok,
         );
         if t < 1. {
