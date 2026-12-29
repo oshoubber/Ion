@@ -1165,6 +1165,25 @@ impl App {
         let preview = self.curve_preview.as_ref().unwrap();
         let can_use = preview.blocked.is_none() && preview.edit.d != self.e().d;
         let msg = preview.blocked.clone();
+        if tool == Tool::Readback {
+            let (mv, before, after) = preview.comparison;
+            p.text(
+                r(x, cy - 23., end - x, 23.),
+                "Lower driver readings  ·  Preview only",
+                14.,
+                true,
+                INK,
+                0,
+            );
+            p.text(
+                r(x, cy, end - x, 23.),
+                &format!("Largest change   {mv} mV   ·   {before} → {after} MHz"),
+                13.,
+                false,
+                ACC,
+                0,
+            );
+        }
         if let Tool::Plateau { mv } = tool {
             let index = self.b().plateau(&self.e().d).unwrap();
             let (old, f) = self.line().points[index];
@@ -1987,6 +2006,19 @@ impl App {
             report.push_str("\nLast trial · ");
             report.push_str(error);
         }
+        if let Some(curve) = &self.curve_report {
+            report.push_str(&format!(
+                "\nV/F readback · {} samples · last two matched {}",
+                curve.reads, curve.repeated
+            ));
+            for &(mv, prior, goal, got) in &curve.points {
+                if goal.abs_diff(got) > CURVE_TOLERANCE_MHZ as u32 {
+                    report.push_str(&format!(
+                        "\n{mv} mV · prior {prior} · requested {goal} · reported {got} MHz"
+                    ));
+                }
+            }
+        }
         report
     }
     fn system(&mut self, p: &Paint) {
@@ -2142,8 +2174,14 @@ impl App {
             0,
         );
         let v = update.version.as_deref().unwrap_or("");
-        let busy = update.phase.busy() || matches!(&update.phase, Phase::Checking);
-        let status = match &update.phase {
+        let busy = update.busy();
+        let install = update.install_offered();
+        let block = if install && !busy {
+            self.update_block()
+        } else {
+            None
+        };
+        let mut status = match &update.phase {
             Phase::Idle => "".into(),
             Phase::Checking => "Checking GitHub…".into(),
             Phase::Current => "You’re up to date".into(),
@@ -2153,24 +2191,39 @@ impl App {
             Phase::Installing | Phase::Restarting => "Restarting Ion…".into(),
             Phase::Failed(e) | Phase::CheckFailed(e) => e.clone(),
         };
-        let install = !v.is_empty() && !matches!(&update.phase, Phase::CheckFailed(_));
+        let (id, label, tip) = if let Some(reason) = block {
+            status = format!("Ion {v} available. {}", reason.reason());
+            if reason == UpdateBlock::Capture {
+                (Id::Update, "Saving profile…", reason.reason())
+            } else {
+                (Id::UpdateTuning, "Open Tuning", reason.reason())
+            }
+        } else if install {
+            (
+                Id::Update,
+                "Update and restart",
+                "Install the verified Windows release",
+            )
+        } else {
+            (
+                Id::CheckUpdate,
+                "Check for updates",
+                "Check GitHub for a new version",
+            )
+        };
         self.btn(
             p,
             r(47., 579., 184., 38.),
-            Id::Update,
-            if install {
-                "Update and restart"
-            } else {
-                "Check for updates"
-            },
+            id,
+            label,
             "",
-            if install { PRIMARY } else { PILL },
-            !busy,
-            if install {
-                "Install the verified Windows release"
+            if install && block.is_none() {
+                PRIMARY
             } else {
-                "Check GitHub for a new version"
+                PILL
             },
+            !busy && block != Some(UpdateBlock::Capture),
+            tip,
         );
         self.btn(
             p,
@@ -2312,6 +2365,17 @@ impl App {
         let trial = m == Modal::Trial;
         let review = matches!(m, Modal::Review | Modal::Startup | Modal::TrialError);
         let checking = m == Modal::Review && self.reviewed.is_none();
+        let refreshed = m == Modal::Review
+            && self
+                .reviewed
+                .as_ref()
+                .is_some_and(|r| self.b().base != r.board.base);
+        let can_preview = m == Modal::TrialError && self.recovery_preview.is_some();
+        let increase = self
+            .reviewed
+            .as_ref()
+            .filter(|_| refreshed)
+            .and_then(|r| r.increased_offset(self.b()));
         let h = if review { 345. } else { 245. };
         let b = r((self.width - 514.) * 0.5, (self.height - h) * 0.5, 514., h);
         p.fill(r(0., 0., self.width, self.height), 0., 0x020308, 0.68 * t);
@@ -2332,8 +2396,12 @@ impl App {
             Modal::TrialError if self.restore_uncertain() => "Check your GPU settings".into(),
             Modal::TrialError => "Trial stopped".into(),
             Modal::Review => {
-                if self.dry {
+                if increase.is_some() {
+                    "Review a higher clock offset".into()
+                } else if self.dry {
                     "Rehearse a trial?".into()
+                } else if refreshed {
+                    "Review refreshed GPU settings".into()
                 } else {
                     "Test these GPU settings?".into()
                 }
@@ -2373,6 +2441,9 @@ impl App {
                 if self.restore_uncertain() {
                     lines.push("Verify the clocks, power limit and fans before continuing.".into());
                     lines.push("Tuning is paused until you reopen Ion.".into());
+                } else if can_preview {
+                    lines.push("The driver repeatedly reported lower clocks.".into());
+                    lines.push("Preview the difference without starting another trial.".into());
                 } else {
                     lines.push("Your draft is still here.".into());
                     lines.push(if error.contains("V/F at ") {
@@ -2416,7 +2487,7 @@ impl App {
                         _ => "Fans on Auto".into(),
                     });
                 }
-                vec![
+                let mut lines = vec![
                     if clocks.is_empty() {
                         "Clock offsets unchanged".into()
                     } else {
@@ -2450,7 +2521,31 @@ impl App {
                     },
                     "Ion will try to restore after 15 s unless you confirm.".into(),
                     "A driver or system freeze can prevent restoration.".into(),
-                ]
+                ];
+                if let Some((mv, prior, new)) = increase {
+                    lines.truncate(3);
+                    lines.push(format!(
+                        "At {mv} mV the change goes from {prior:+} to {new:+} MHz."
+                    ));
+                    lines.push("Review the refreshed curve before applying.".into());
+                    lines.push("This replaces the draft and clears its undo history.".into());
+                    lines.push("No GPU settings will be written.".into());
+                } else if refreshed && let Some(r) = &self.reviewed {
+                    let note = r
+                        .board
+                        .plateau(&r.draft)
+                        .filter(|_| r.draft.lines[0] != r.board.initial.lines[0])
+                        .map(|i| {
+                            let (mv, y) = r.draft.lines[0].points[i];
+                            format!(
+                                "Fresh readings   ·   Plateau {} MHz from {mv} mV",
+                                y + r.draft.v[CORE]
+                            )
+                        })
+                        .unwrap_or_else(|| "Updated using the latest driver readings.".into());
+                    lines.insert(3, note);
+                }
+                lines
             }
             Modal::Trial => vec![
                 if self.dry {
@@ -2480,15 +2575,33 @@ impl App {
                 s,
                 14.5,
                 false,
-                if i == 4 { SUN } else { DIM },
+                if i == 4 + usize::from(refreshed) {
+                    SUN
+                } else if refreshed && i == 3 {
+                    ACC
+                } else {
+                    DIM
+                },
                 0,
             )
         }
         if m == Modal::TrialError {
+            if can_preview {
+                self.btn(
+                    p,
+                    r(b.x + 24., b.bottom() - 68., 140., 42.),
+                    Id::PreviewReadback,
+                    "Preview clocks",
+                    "",
+                    SELECT,
+                    true,
+                    "Compare lower readings with this draft without writing settings",
+                );
+            }
             let copied = self.notice == "GPU support details copied";
             self.btn(
                 p,
-                r(b.right() - 357., b.bottom() - 68., 154., 42.),
+                r(b.right() - 346., b.bottom() - 68., 145., 42.),
                 Id::CopySupport,
                 if copied { "Copied" } else { "Copy details" },
                 if copied { "check" } else { "restore" },
@@ -2515,6 +2628,7 @@ impl App {
         let ok = match m {
             Modal::TrialError => "Back to draft",
             Modal::Review if checking => "Checking…",
+            Modal::Review if increase.is_some() => "Review in editor",
             Modal::Startup => "Enable at sign-in",
             Modal::Review if !self.dry && crate::elevation::needed() => "Approve & test",
             Modal::Review => "Start trial",

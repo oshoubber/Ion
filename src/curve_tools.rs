@@ -8,6 +8,7 @@ use crate::{
 pub enum Tool {
     Menu,
     Pick,
+    Readback,
     Plateau { mv: i32 },
 }
 
@@ -18,6 +19,92 @@ pub struct Preview {
 }
 
 impl Board {
+    /// A failed trial can inform a new draft, never a second automatic write.
+    /// Only use repeated lower readings on explicitly edited bins. Leave the
+    /// driver's other bins, the voltage grid and all sliders alone.
+    pub(crate) fn readback_preview(
+        &self,
+        edit: &Edit,
+        report: &crate::guard::CurveReport,
+    ) -> Option<Preview> {
+        let d = &edit.d;
+        if !self.caps.curve
+            || d.stock
+            || d.source.is_some()
+            || d.v[CORE] != self.initial.v[CORE]
+            || d.v[VOLT] != self.initial.v[VOLT]
+            || !report.repeated
+            || report.reads != 4
+            || report.points.len() != self.base.len()
+        {
+            return None;
+        }
+        let mut targets = Vec::with_capacity(self.base.len());
+        let mut comparison = (0, 0, 0);
+        for (&(x, old), &(mv, prior, goal, got)) in self.base.iter().zip(&report.points) {
+            let requested = self.freq(d, x);
+            if x != mv || !(100..=4000).contains(&got) {
+                return None;
+            }
+            let mismatch = goal.abs_diff(got) > CURVE_TOLERANCE_MHZ as u32;
+            if mismatch && (got >= goal || got == prior || goal == prior || goal != requested) {
+                return None;
+            }
+            let new = if goal != prior && requested == goal && requested != old {
+                got.min(goal)
+            } else {
+                requested
+            };
+            if requested - new > comparison.1 - comparison.2 {
+                comparison = (x, requested, new);
+            }
+            targets.push((x, new));
+        }
+        if comparison.1 - comparison.2 <= CURVE_TOLERANCE_MHZ {
+            return None;
+        }
+        let mut preview = edit.clone();
+        preview.d = self.fit_driver_targets(d, &targets).ok()?;
+        preview.selected[0] = preview.d.lines[0].nearest(comparison.0);
+        Some(Preview {
+            edit: preview,
+            blocked: None,
+            comparison,
+        })
+    }
+
+    /// Keep the editor's sparse handles where possible, adding only the anchors
+    /// needed to reproduce an exact target at *every* driver voltage.
+    pub(crate) fn fit_driver_targets(
+        &self,
+        d: &Draft,
+        targets: &[(i32, i32)],
+    ) -> Result<Draft, String> {
+        if !self.caps.curve
+            || !targets
+                .iter()
+                .map(|p| p.0)
+                .eq(self.base.iter().map(|p| p.0))
+            || targets.iter().any(|p| !(100..=4000).contains(&p.1))
+        {
+            return Err("Invalid driver curve.".into());
+        }
+        if let Some(pair) = targets.windows(2).find(|p| p[0].1 > p[1].1) {
+            return Err(format!(
+                "Curve drops at {} mV. Review the adjacent points.",
+                pair[1].0
+            ));
+        }
+        let mut candidate = d.clone();
+        let relative: Vec<_> = targets.iter().map(|&(x, y)| (x, y - d.v[CORE])).collect();
+        self.fit_section(&mut candidate, 0, i32::MAX, &relative, 0);
+        self.plan(&candidate)?;
+        if targets.iter().any(|&(x, y)| self.freq(&candidate, x) != y) {
+            return Err("Could not preserve every voltage point. Review the draft.".into());
+        }
+        Ok(candidate)
+    }
+
     /// Return the start of a true, terminal flat section. Ignore idle flats.
     pub fn plateau(&self, d: &Draft) -> Option<usize> {
         let p = &d.lines[0].points;

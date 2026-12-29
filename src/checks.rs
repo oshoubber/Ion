@@ -95,7 +95,7 @@ fn shifted_curve(b: &Board, mhz: i32) -> Board {
 }
 
 #[test]
-fn review_preserves_the_exact_manual_curve_through_the_guard_transport() {
+fn review_refreshes_unedited_clocks_and_preserves_the_exact_manual_targets() {
     let mut b = shifted_curve(&fixture(), 0);
     b.layout.arch = 0x170;
     b.layout.memory_pair = None;
@@ -108,25 +108,219 @@ fn review_preserves_the_exact_manual_curve_through_the_guard_transport() {
     let original = b.plan(&d).unwrap();
     assert_ne!(original, b.table);
     assert_eq!(b.review_draft(&b, &d).unwrap(), d);
-    for drift in [-15, 15] {
+    for drift in [-15, 15, 30, 45] {
         let fresh = shifted_curve(&b, drift);
         let reviewed = b.review_draft(&fresh, &d).unwrap();
         assert!(d.source.is_none());
-        assert_eq!(reviewed.source.as_deref().unwrap().raw, b.base);
+        assert!(reviewed.source.is_none());
         let wire = crate::storage::pack(&reviewed).unwrap();
         let decoded = crate::storage::unpack(&wire, &fresh).unwrap();
-        assert_eq!(decoded.serialize(), d.serialize());
-        assert_eq!(fresh.plan(&decoded).unwrap(), original);
-        for &(x, _) in &b.base {
-            assert_eq!(fresh.freq(&decoded, x), b.freq(&d, x));
+        assert_eq!(decoded, reviewed);
+        let plan = fresh.plan(&decoded).unwrap();
+        for (i, &(x, old)) in b.base.iter().enumerate() {
+            let target = b.freq(&d, x);
+            let expected = fresh.freq(&decoded, x);
+            if target == old {
+                assert_eq!(expected, old + drift);
+            } else if x == 895 {
+                assert_eq!(expected, 2707);
+            }
+            assert_eq!(
+                plan[22 + 9 * i],
+                b.offsets[i] + (expected - old - drift) * 1000
+            );
         }
     }
-    for drift in [-16, 16] {
-        assert!(b.review_draft(&shifted_curve(&b, drift), &d).is_err());
-    }
+    // A lower fresh reference would exceed this fixture's already high offset.
+    assert!(b.review_draft(&shifted_curve(&b, -30), &d).is_err());
     let mut power = b.initial.clone();
     power.v[POWER] = 90;
-    assert!(b.review_draft(&shifted_curve(&b, 1), &power).is_err());
+    let fresh = shifted_curve(&b, 60);
+    let reviewed = b.review_draft(&fresh, &power).unwrap();
+    assert_eq!(reviewed.lines[0], fresh.initial.lines[0]);
+    assert_eq!(fresh.plan(&reviewed).unwrap(), b.table);
+    assert_eq!(fresh.mw(&reviewed), b.mw(&power));
+}
+
+#[test]
+fn ampere_refresh_keeps_the_875_mv_plateau_and_untouched_raw_offsets() {
+    let mut b = fixture();
+    b.layout.arch = 0x170;
+    b.layout.memory_pair = None;
+    b.caps.memory = false;
+    b.caps.boost = false;
+    b.layout.count = 127;
+    b.base = (0..127)
+        .map(|i| {
+            (
+                450 + i * 25 / 4,
+                if i < 68 {
+                    240 + i * 22
+                } else {
+                    1770 + (i - 68) * 3
+                },
+            )
+        })
+        .collect();
+    b.offsets = vec![127; 127];
+    for i in 0..127 {
+        b.table[22 + 9 * i] = 127;
+    }
+    let b = shifted_curve(&b, 0);
+    let mut d = b.initial.clone();
+    let i = d.lines[0].add(875, 1905);
+    for p in &mut d.lines[0].points[i..] {
+        p.1 = 1905;
+    }
+    for shift in [-45, 30, 60] {
+        let fresh = shifted_curve(&b, shift);
+        let candidate = b.review_draft(&fresh, &d).unwrap();
+        let review = crate::app::Reviewed {
+            board: Box::new(fresh.clone()),
+            original: d.clone(),
+            draft: candidate.clone(),
+        };
+        assert_eq!(review.increased_offset(&b).is_some(), shift < 0);
+        let plan = fresh.plan(&candidate).unwrap();
+        for (i, &(x, y)) in b.base.iter().enumerate() {
+            if x >= 875 {
+                assert_eq!(fresh.freq(&candidate, x), 1905);
+                assert_eq!(plan[22 + 9 * i], 127 + (1905 - y - shift) * 1000);
+            } else if b.freq(&d, x) == y {
+                assert_eq!(plan[22 + 9 * i], 127);
+            }
+        }
+        assert_eq!(candidate.v, d.v);
+        assert_eq!(candidate.lines[1], d.lines[1]);
+        let mut core = b.initial.clone();
+        core.v[CORE] = -30;
+        let candidate = b.review_draft(&fresh, &core).unwrap();
+        assert_eq!(fresh.plan(&candidate).unwrap(), b.plan(&core).unwrap());
+    }
+    assert!(b.review_draft(&shifted_curve(&b, -135), &d).is_err());
+}
+
+#[test]
+fn protected_profile_cannot_hide_a_stale_untouched_reference() {
+    let b = shifted_curve(&fixture(), 0);
+    let mut saved = b.initial.clone();
+    saved.source = Some(std::sync::Arc::new(Capture::from_board(&b)));
+    saved.v[POWER] = 90;
+    let fresh = shifted_curve(&b, 30);
+    assert!(b.review_draft(&fresh, &saved).is_err());
+    assert!(fresh.review_draft(&fresh, &saved).is_err());
+    assert_eq!(
+        b.review_draft(&shifted_curve(&b, 15), &saved).unwrap(),
+        saved
+    );
+}
+
+fn low_clock_readback() -> (Board, crate::app::Edit, crate::guard::CurveReport) {
+    let mut b = fixture();
+    b.base = vec![
+        (695, 180),
+        (700, 480),
+        (710, 480),
+        (715, 480),
+        (725, 480),
+        (750, 480),
+        (770, 480),
+        (790, 480),
+        (795, 517),
+    ];
+    b.initial.lines[0].points = vec![b.base[0], b.base[4], b.base[7], b.base[8]];
+    let mut d = b.initial.clone();
+    d.lines[0].change(1, 725, 419);
+    assert_eq!(b.freq(&d, 770), 461);
+    let report = crate::guard::CurveReport {
+        reads: 4,
+        repeated: true,
+        points: b
+            .base
+            .iter()
+            .map(|&(x, old)| {
+                let goal = b.freq(&d, x);
+                (
+                    x,
+                    old,
+                    goal,
+                    if (700..=770).contains(&x) { 420 } else { old },
+                )
+            })
+            .collect(),
+    };
+    (
+        b,
+        crate::app::Edit {
+            d,
+            selected: [1, 0],
+            samples: vec![],
+        },
+        report,
+    )
+}
+
+#[test]
+fn readback_only_previews_repeated_lower_values_for_edited_clocks() {
+    let (b, edit, mut report) = low_clock_readback();
+    let p = b.readback_preview(&edit, &report).unwrap();
+    assert_eq!(p.comparison, (770, 461, 420));
+    for &(x, old) in &b.base {
+        let y = b.freq(&p.edit.d, x);
+        let goal = b.freq(&edit.d, x);
+        assert!(y <= goal);
+        if goal == old {
+            assert_eq!(y, old);
+        }
+    }
+    assert_eq!(p.edit.d.v, edit.d.v);
+    assert_eq!(p.edit.d.lines[1], edit.d.lines[1]);
+    assert_eq!(b.freq(&p.edit.d, 770), 420);
+    assert_eq!(b.freq(&p.edit.d, 725), 419);
+    assert_eq!(b.freq(&p.edit.d, 790), 480);
+    report.repeated = false;
+    assert!(b.readback_preview(&edit, &report).is_none());
+    report.repeated = true;
+    report.points[6].3 = 480;
+    assert!(b.readback_preview(&edit, &report).is_none());
+    report.points[6].3 = 485;
+    assert!(b.readback_preview(&edit, &report).is_none());
+    report.points[6].3 = 420;
+    report.points[6].0 = 771;
+    assert!(b.readback_preview(&edit, &report).is_none());
+}
+
+#[test]
+#[ignore = "Uses an isolated editor with a read-only GPU monitor"]
+fn restored_readback_is_a_cancelable_undoable_preview_only() {
+    use crate::app::{App, Id, Modal};
+    let mut a = App::new(Default::default(), crate::storage::Prefs([false; 4]));
+    let (b, edit, report) = low_clock_readback();
+    let original = edit.d.clone();
+    a.board = Some(Box::new(b));
+    a.edit = Some(edit);
+    a.modal = Some(Modal::Trial);
+    a.session = Some(crate::guard::Session::failed_for_test(&format!(
+        "curve-report {}\nVerifying · V/F at 770 mV · requested 461 MHz, driver reported 420 MHz. · Original settings retained or restored",
+        serde_json::to_string(&report).unwrap()
+    )));
+    a.tick();
+    assert!(a.modal == Some(Modal::TrialError) && a.session.is_none());
+    assert!(
+        a.gpu_report()
+            .contains("770 mV · prior 480 · requested 461 · reported 420")
+    );
+    assert_eq!(a.e().d, original);
+    a.action(Id::PreviewReadback);
+    assert!(a.panel_out && a.curve_preview.is_some());
+    a.modal = None;
+    a.panel_out = false;
+    assert_eq!(a.e().d, original);
+    a.action(Id::UseCurve);
+    assert_eq!(a.b().freq(&a.e().d, 770), 420);
+    a.key(90, true, false);
+    assert_eq!(a.e().d, original);
+    assert!(a.session.is_none());
 }
 
 #[test]
@@ -147,7 +341,7 @@ fn review_rejects_changed_hardware_controls_and_untouched_table_words() {
     reject(|b| b.table[2311] += 1);
     reject(|b| b.offsets[0] += 1);
     reject(|b| b.base[4].0 += 1);
-    reject(|b| b.base[4].1 += 16);
+    reject(|b| b.base[4].1 = 3000);
     reject(|b| b.power -= 1);
     reject(|b| b.watts -= 1);
     reject(|b| b.fans -= 1);
@@ -934,4 +1128,72 @@ fn smooth_ramp_after_flat_section_preserves_the_flat_clock_and_limits() {
         .segment(original, 870, 895, b.initial_bend(original, 870, 895), 1)
         .unwrap();
     assert_eq!(b.smooth_segment(original, 870, 895, 1).unwrap(), short);
+}
+
+#[test]
+fn update_allows_saved_drafts_and_rechecks_changes() {
+    use crate::app::{Edit, UpdateBlock};
+    let board = fixture();
+    let mut edit = Edit {
+        d: board.initial.clone(),
+        selected: [3, 0],
+        samples: Vec::new(),
+    };
+    assert!(!edit.unsaved(&board.initial, std::iter::empty()));
+    edit.d.lines[0].points[3].1 -= 15;
+    let unsaved = edit.unsaved(&board.initial, std::iter::once(board.initial.clone()));
+    assert_eq!(
+        UpdateBlock::pending(false, false, unsaved),
+        Some(UpdateBlock::Draft)
+    );
+    assert_eq!(
+        UpdateBlock::pending(false, true, unsaved),
+        Some(UpdateBlock::Capture)
+    );
+    assert_eq!(
+        UpdateBlock::pending(true, false, unsaved),
+        Some(UpdateBlock::Session)
+    );
+
+    // Round-trip the same on-disk format as Save, without touching user slots.
+    let mut saved = edit.d.clone();
+    saved.source = Some(std::sync::Arc::new(Capture::from_board(&board)));
+    let profiles = [
+        format!("ION1 {}\n{}", board.uuid, edit.d.serialize()),
+        format!(
+            "ION2 {}\n{}",
+            board.uuid,
+            crate::storage::pack(&saved).unwrap()
+        ),
+    ];
+    for text in profiles {
+        let loaded = crate::storage::decode_profile(&text, &board).unwrap();
+        let unsaved = edit.unsaved(&board.initial, std::iter::once(loaded.clone()));
+        assert_eq!(UpdateBlock::pending(false, false, unsaved), None);
+        assert_eq!(
+            UpdateBlock::pending(true, false, unsaved),
+            Some(UpdateBlock::Session)
+        );
+        let mut changed = edit.clone();
+        changed.d.v[MEM] += 5;
+        assert!(changed.unsaved(&board.initial, std::iter::once(loaded)));
+    }
+    assert!(edit.unsaved(&board.initial, std::iter::empty()));
+}
+
+#[test]
+fn update_check_failure_never_offers_install_for_a_cached_version() {
+    use crate::updater::{Phase, View};
+    let mut view = View {
+        version: Some("1.0.0".into()),
+        phase: Phase::CheckFailed("Offline".into()),
+        ..Default::default()
+    };
+    assert!(!view.install_offered());
+    view.phase = Phase::Checking;
+    assert!(view.busy());
+    view.phase = Phase::Available;
+    assert!(!view.busy() && view.install_offered());
+    view.phase = Phase::Restarting;
+    assert!(view.busy());
 }

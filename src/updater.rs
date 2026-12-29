@@ -37,6 +37,14 @@ pub struct View {
     pub version: Option<String>,
     pub phase: Phase,
 }
+impl View {
+    pub fn busy(&self) -> bool {
+        self.phase.busy() || matches!(self.phase, Phase::Checking)
+    }
+    pub fn install_offered(&self) -> bool {
+        self.version.is_some() && !matches!(self.phase, Phase::CheckFailed(_))
+    }
+}
 pub enum Action {
     Check,
     Auto(bool),
@@ -131,6 +139,12 @@ impl Shared {
     pub fn fail(&self, msg: String) {
         self.stage.lock().unwrap().take();
         self.phase(Phase::Failed(msg));
+    }
+    pub fn defer_restart(&self) {
+        // Closing the helper's input without a commit cancels this handoff.
+        // Keep the offer, but require another explicit install request.
+        self.stage.lock().unwrap().take();
+        self.phase(Phase::Available);
     }
 }
 

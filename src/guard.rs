@@ -67,7 +67,12 @@ impl Session {
     pub fn failed_for_test(message: &str) -> Self {
         let (send, _) = mpsc::channel();
         let (tx, events) = mpsc::channel();
-        tx.send(format!("end {message}")).unwrap();
+        if let Some((report, error)) = message.split_once('\n') {
+            tx.send(report.to_string()).unwrap();
+            tx.send(format!("end {error}")).unwrap();
+        } else {
+            tx.send(format!("end {message}")).unwrap();
+        }
         Self {
             send,
             events,
@@ -395,9 +400,33 @@ impl Watch {
         Ok(false)
     }
 }
-// Offset readback and the live curve come from different driver calls. Only
-// wait for bins that still show their old frequency after an exact table
-// readback. Never repeat a write or accept a different table or voltage grid.
+/// Read-only evidence from the initial post-write check. Send it back to the
+/// editor only after a verified restore, never as instructions to the guard.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CurveReport {
+    pub reads: usize,
+    pub repeated: bool,
+    // Voltage, opening MHz, requested MHz, reported MHz.
+    pub points: Vec<(i32, i32, i32, i32)>,
+}
+impl CurveReport {
+    fn record(&mut self, before: &[(i32, i32)], expected: &[(i32, i32)], actual: &[(i32, i32)]) {
+        let points = before
+            .iter()
+            .zip(expected)
+            .zip(actual)
+            .map(|((&(x, old), &(_, goal)), &(_, got))| (x, old, goal, got))
+            .collect();
+        self.repeated = self.reads > 0 && self.points == points;
+        self.points = points;
+        self.reads += 1;
+    }
+}
+
+// Offset readback and frequencies come from separate driver calls. On the
+// first verification only, allow the old clock, a clock still rising to its
+// target, or a lower clock shared with an edit on the same original flat.
+// Never retry a write, accept a different table/grid, or relax the final test.
 fn verify_bins(
     before: &[(i32, i32)],
     expected: &[(i32, i32)],
@@ -412,14 +441,22 @@ fn verify_bins(
         }
         let mut largest = 0;
         let mut detail = None;
-        let mut stale = true;
-        for ((&(x, y), &(mv, goal)), &(prior_x, old)) in actual.iter().zip(expected).zip(before) {
+        let mut settling = true;
+        for (i, ((&(x, y), &(mv, goal)), &(prior_x, old))) in
+            actual.iter().zip(expected).zip(before).enumerate()
+        {
             if x != mv || x != prior_x {
                 return Err("The driver changed the voltage grid.".into());
             }
             let diff = y.abs_diff(goal);
             if diff > CURVE_TOLERANCE_MHZ as u32 {
-                stale &= y == old;
+                let shared_lower = y < goal
+                    && goal < old
+                    && (0..i)
+                        .rev()
+                        .take_while(|&j| before[j].1 == old)
+                        .any(|j| expected[j].1.abs_diff(y) <= CURVE_TOLERANCE_MHZ as u32);
+                settling &= y == old || (old < y && y < goal) || shared_lower;
                 if diff > largest {
                     largest = diff;
                     detail = Some((x, goal, y));
@@ -429,7 +466,7 @@ fn verify_bins(
         let Some((mv, requested, got)) = detail else {
             return Ok(());
         };
-        if !allow_settle || !stale || attempt == 3 {
+        if !allow_settle || !settling || attempt == 3 {
             return Err(format!(
                 "V/F at {mv} mV · requested {requested} MHz, driver reported {got} MHz."
             ));
@@ -442,14 +479,14 @@ impl Lease {
     // Verify the actual V/F bins as well as the requested offset words. A
     // matching API return code alone does not establish that the curve took.
     fn verify(&self, d: &Draft, t: &[i32; 2312], restoring: bool) -> Fallible<()> {
-        self.verify_state(d, t, restoring, false)
+        self.verify_state(d, t, restoring, None)
     }
     fn verify_state(
         &self,
         d: &Draft,
         t: &[i32; 2312],
         restoring: bool,
-        after_write: bool,
+        mut report: Option<&mut CurveReport>,
     ) -> Fallible<()> {
         if self.sim {
             return Ok(());
@@ -484,6 +521,7 @@ impl Lease {
                 .iter()
                 .map(|&(x, y)| (x, if restoring { y } else { self.b.freq(d, x) }))
                 .collect();
+            let initial_write = report.is_some() && self.table;
             verify_bins(
                 &self.b.base,
                 &expected,
@@ -492,6 +530,9 @@ impl Lease {
                         .map_err(String::from)?;
                     if snapshot.layout != self.b.layout || snapshot.table.as_ref() != t {
                         return Err("Driver curve layout or offsets changed".into());
+                    }
+                    if let Some(report) = &mut report {
+                        report.record(&self.b.base, &expected, &snapshot.base);
                     }
                     Ok(snapshot.base)
                 },
@@ -505,7 +546,7 @@ impl Lease {
                     }
                     Ok(())
                 },
-                after_write && self.table,
+                initial_write,
             )?;
         }
         Ok(())
@@ -517,6 +558,7 @@ fn monitor(
     t: &[i32; 2312],
     rx: Receiver<String>,
     out: &mut dyn Write,
+    report: &mut CurveReport,
 ) -> Fallible<()> {
     let limit = d.v[TEMP];
     let initial = l.c.sample();
@@ -532,7 +574,7 @@ fn monitor(
     l.verify(&l.b.initial, &l.b.table, true)
         .map_err(|e| format!("Before applying · {e}"))?;
     l.apply(d, t, temp).map_err(|e| format!("Applying · {e}"))?;
-    l.verify_state(d, t, false, true)
+    l.verify_state(d, t, false, Some(report))
         .map_err(|e| format!("Verifying · {e}"))?;
     let start = Instant::now();
     let mut pulse = start;
@@ -619,7 +661,7 @@ fn run(
     let draft = crate::storage::unpack(&encoded, &b)?;
     let t = b.plan(&draft)?;
     if b.signature != sig {
-        return Err("GPU settings changed during approval. Reopen Ion to refresh.".into());
+        return Err("GPU settings changed during approval. Review the draft again.".into());
     }
     if key(&t) != expected {
         return Err("Driver plan changed during approval. Reopen Ion to refresh.".into());
@@ -647,7 +689,8 @@ fn run(
         target: 0,
         kept: false,
     };
-    let reason = monitor(&mut lease, &draft, &t, rx, out)
+    let mut report = CurveReport::default();
+    let reason = monitor(&mut lease, &draft, &t, rx, out, &mut report)
         .err()
         .unwrap_or_default();
     // Only a real write followed by confirmed recovery can qualify for sign-in.
@@ -669,6 +712,14 @@ fn run(
                         serde_json::to_string(&id).map_err(|e| e.to_string())?
                     );
                 }
+            }
+            if !sim
+                && !automatic
+                && touched
+                && reason.starts_with("Verifying · V/F at ")
+                && let Ok(json) = serde_json::to_string(&report)
+            {
+                let _ = writeln!(out, "curve-report {json}");
             }
             let _ = writeln!(
                 out,
@@ -692,6 +743,65 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_lower_clocks_never_count_as_a_verified_write() {
+        for (before, requested, actual) in [
+            (
+                vec![(725, 480), (770, 480), (790, 480)],
+                vec![(725, 419), (770, 461), (790, 480)],
+                vec![(725, 420), (770, 420), (790, 480)],
+            ),
+            (
+                vec![(875, 1770), (900, 1800)],
+                vec![(875, 1905), (900, 1905)],
+                vec![(875, 1885), (900, 1905)],
+            ),
+        ] {
+            let mut report = CurveReport::default();
+            let mut waits = 0;
+            let failure = verify_bins(
+                &before,
+                &requested,
+                || {
+                    report.record(&before, &requested, &actual);
+                    Ok(actual.clone())
+                },
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(waits, 3);
+            assert_eq!(report.reads, 4);
+            assert!(report.repeated);
+            assert!(
+                failure.contains("461 MHz, driver reported 420 MHz")
+                    || failure.contains("1905 MHz, driver reported 1885 MHz")
+            );
+            let mut samples = [actual.clone(), requested.clone()].into_iter();
+            verify_bins(
+                &before,
+                &requested,
+                || Ok(samples.next().unwrap()),
+                || Ok(()),
+                true,
+            )
+            .unwrap();
+            assert!(
+                verify_bins(
+                    &before,
+                    &requested,
+                    || Ok(actual.clone()),
+                    || panic!("active trial"),
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn only_the_initial_read_can_wait_for_the_original_clock() {
         let before = [(700, 480), (725, 480)];

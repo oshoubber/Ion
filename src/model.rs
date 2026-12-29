@@ -574,9 +574,9 @@ impl Board {
         b.validate(&b.initial)?;
         Ok(b)
     }
-    /// Preflight a manual trial on a fresh snapshot. The guard still checks
-    /// that exact snapshot again after Windows grants access.
-    pub fn review_draft(&self, fresh: &Board, d: &Draft) -> Fallible<Draft> {
+    /// Frequencies can move without a change to the programmed settings.
+    /// Never use this distinction for a different card, grid or control table.
+    pub(crate) fn same_controls(&self, fresh: &Board) -> Fallible<()> {
         if self.uuid != fresh.uuid || self.name != fresh.name || self.driver != fresh.driver {
             return Err("GPU or driver changed. Reopen Ion.".into());
         }
@@ -607,45 +607,106 @@ impl Board {
         {
             return Err("GPU controls or limits changed. Reopen Ion.".into());
         }
+        Ok(())
+    }
+    /// Preflight a manual trial on a fresh snapshot. The guard still checks
+    /// that exact snapshot again after Windows grants access.
+    pub fn review_draft(&self, fresh: &Board, d: &Draft) -> Fallible<Draft> {
+        self.same_controls(fresh)?;
         if d.stock && self.stock != fresh.stock {
             return Err("Stock curve changed or unavailable. Reopen Ion.".into());
         }
 
         let requested = self.plan(d)?;
-        let mut candidate = d.clone();
-        if self.base != fresh.base {
-            let edits_curve = self.caps.curve
-                && (0..self.layout.count).any(|i| requested[delta(i)] != self.table[delta(i)]);
-            if !edits_curve
-                || self
-                    .base
-                    .iter()
-                    .zip(&fresh.base)
-                    .any(|(a, b)| a.1.abs_diff(b.1) > CURVE_TOLERANCE_MHZ as u32)
-            {
-                return Err("GPU curve shifted. Reopen Ion and review the curve.".into());
-            }
-            // Bind implicit edits to their ORIGINAL driver bins. Recomputing
-            // their offsets against the new frequencies would change the tune.
-            if !d.stock && d.source.is_none() {
-                candidate.source = Some(std::sync::Arc::new(Capture::from_board(self)));
-            }
-        }
-
-        // Recreate the guard's view, including the sparse handles reconstructed
-        // from a protected capture. Neither a changed offset nor a changed
-        // frequency between handles is an acceptable result of preflight.
+        let refresh = self.base != fresh.base && !d.stock && d.source.is_none();
+        let candidate = if refresh {
+            self.refresh_manual(fresh, d)?
+        } else {
+            d.clone()
+        };
+        // Recreate the guard's view. Stock and protected captures retain their
+        // exact table and frequencies. A refreshed manual plan is calculated
+        // once for review, never recalculated after approval.
+        let (reference, expected) = if refresh {
+            (fresh, fresh.plan(&candidate)?)
+        } else {
+            (self, requested)
+        };
         let reviewed = crate::storage::unpack(&crate::storage::pack(&candidate)?, fresh)?;
-        if reviewed.serialize() != d.serialize()
-            || fresh.plan(&reviewed)? != requested
+        if (d.stock || d.source.is_some())
+            && let Some((_, &(mv, _))) = fresh.base.iter().enumerate().find(|&(i, &(x, y))| {
+                expected[delta(i)] == fresh.table[delta(i)]
+                    && fresh.freq(&reviewed, x).abs_diff(y) > CURVE_TOLERANCE_MHZ as u32
+            })
+        {
+            return Err(format!(
+                "Saved reference differs at {mv} mV. Review a fresh draft before applying."
+            ));
+        }
+        if reviewed.serialize() != candidate.serialize()
+            || fresh.plan(&reviewed)? != expected
             || self
                 .base
                 .iter()
-                .any(|&(x, _)| self.freq(d, x) != fresh.freq(&reviewed, x))
+                .any(|&(x, _)| reference.freq(&candidate, x) != fresh.freq(&reviewed, x))
         {
             return Err("The draft no longer matches the driver. Reopen Ion.".into());
         }
         Ok(reviewed)
+    }
+    fn refresh_manual(&self, fresh: &Board, d: &Draft) -> Fallible<Draft> {
+        // Pure power, fan, memory and global core edits carry no absolute
+        // V/F targets. Never turn a change in readings into an offset write.
+        if d.lines[0] == self.initial.lines[0] {
+            let mut refreshed = d.clone();
+            refreshed.lines[0] = fresh.initial.lines[0].clone();
+            if fresh.plan(&refreshed)? != self.plan(d)? {
+                return Err("Clock offsets changed during refresh. Review the draft.".into());
+            }
+            return Ok(refreshed);
+        }
+        let global = d.v[CORE] - self.initial.v[CORE];
+        // A flattened tail can cross the old curve. The crossing is still
+        // pinned, even if its original delta was zero.
+        let pinned = self
+            .plateau(d)
+            .map(|i| d.lines[0].points[i].0)
+            .filter(|&start| {
+                self.base
+                    .iter()
+                    .any(|&(x, y)| x >= start && self.freq(d, x) != y + global)
+            });
+        // A ramp between a moving, unedited endpoint and a pinned endpoint
+        // needs new intermediate samples. Keep every untouched raw bin intact.
+        let mut handles = d.clone();
+        for (x, y) in &mut handles.lines[0].points {
+            let i = self
+                .base
+                .binary_search_by_key(x, |p| p.0)
+                .map_err(|_| "Voltage point changed")?;
+            if *y + d.v[CORE] == self.base[i].1 + global && pinned.is_none_or(|start| *x < start) {
+                *y = fresh.base[i].1 - fresh.initial.v[CORE];
+            }
+        }
+        fresh.validate(&handles)?;
+        let targets: Vec<_> = self
+            .base
+            .iter()
+            .zip(&fresh.base)
+            .map(|(&(x, old), &(_, now))| {
+                let goal = self.freq(d, x);
+                let edited = goal != old + global || pinned.is_some_and(|start| x >= start);
+                (
+                    x,
+                    if edited {
+                        fresh.freq(&handles, x)
+                    } else {
+                        now + global
+                    },
+                )
+            })
+            .collect();
+        fresh.fit_driver_targets(&handles, &targets)
     }
     pub fn freq(&self, d: &Draft, x: i32) -> i32 {
         let p = &d.lines[0].points;
