@@ -89,7 +89,7 @@ impl UpdateBlock {
     }
     pub(crate) fn reason(self) -> &'static str {
         match self {
-            Self::Session => "Choose End session and wait for Ion to restore your settings.",
+            Self::Session => "Choose Reset → Revert to previous settings before updating.",
             Self::Capture => "Waiting for the profile to finish saving.",
             Self::Draft => "Save your draft or discard it with Reset → Opening settings.",
         }
@@ -127,15 +127,23 @@ pub struct Reviewed {
     pub original: Draft,
 }
 impl Reviewed {
+    pub fn refreshed(&self, opening: &Board) -> bool {
+        self.board.base != opening.base || self.draft != self.original
+    }
     // A lower reference may turn a reduction into a boost. Never send a new
     // positive offset, or a larger boost, straight from a refresh to UAC.
     pub fn increased_offset(&self, opening: &Board) -> Option<(i32, i32, i32)> {
-        if self.board.base == opening.base || self.original.stock || self.original.source.is_some()
-        {
+        if !self.refreshed(opening) || self.draft.stock || self.draft.source.is_some() {
             return None;
         }
-        opening
-            .base
+        let reference = if let Some(c) = &self.original.source {
+            &c.raw
+        } else if self.original.stock {
+            &opening.stock.as_ref()?.raw
+        } else {
+            &opening.base
+        };
+        reference
             .iter()
             .zip(&self.board.base)
             .filter_map(|(&(x, old), &(_, now))| {
@@ -644,9 +652,27 @@ impl App {
         if self.review_id != id || self.modal != Some(Modal::Review) || self.panel_out {
             return;
         }
+        if self.down == Id::Cancel {
+            self.panel_out = true;
+            self.down = Id::None;
+            return;
+        }
         match result {
-            Ok(reviewed) => self.reviewed = Some(reviewed),
-            Err(e) => self.trial_failed(format!("Before approval · {e}")),
+            Ok(reviewed) => {
+                // Apply is the user's authorization for this exact edit. Only
+                // pause for a newly higher offset or an explicit boost change.
+                let confirm = reviewed.increased_offset(self.b()).is_some()
+                    || reviewed.draft.v[VOLT] > self.b().initial.v[VOLT];
+                self.reviewed = Some(reviewed);
+                if !confirm {
+                    let alpha = self.panel_alpha;
+                    self.action(Id::Ok);
+                    if self.modal == Some(Modal::Trial) {
+                        self.panel_alpha = alpha;
+                    }
+                }
+            }
+            Err(e) => self.trial_failed(format!("Before applying · {e}")),
         }
     }
     fn begin_review(&mut self) {
@@ -774,7 +800,13 @@ impl App {
                         && !msg.starts_with("Permission declined")
                         && !msg.starts_with("Trial expired"))
                 {
-                    self.trial_failed(msg);
+                    self.trial_failed(
+                        msg.replace(
+                            "Another Ion session is active",
+                            "Another copy of Ion is already tuning this GPU.",
+                        )
+                        .replace("Session ended", "Revert requested"),
+                    );
                 } else if let Some(guarded) = verified {
                     match crate::startup::Permit::verified(
                         self.slot,
@@ -791,7 +823,10 @@ impl App {
                         Err(e) => self.say(format!("Restored. {e}")),
                     }
                 } else {
-                    self.say(msg);
+                    self.say(msg.trim_start_matches("Session ended · ").replace(
+                        "Another Ion session is active",
+                        "Another copy of Ion is already tuning this GPU.",
+                    ));
                 }
                 changed = true
             }
@@ -802,7 +837,7 @@ impl App {
         changed
     }
     fn adopt_review(&mut self, review: Reviewed) {
-        if self.b().base == review.board.base {
+        if !review.refreshed(self.b()) {
             return;
         }
         let edit = self.edit.as_mut().unwrap();
@@ -1053,7 +1088,7 @@ impl App {
         if self.reset_open
             && !matches!(
                 id,
-                Id::ResetMenu | Id::Reset | Id::ResetProfile | Id::ResetStock
+                Id::ResetMenu | Id::Reset | Id::ResetProfile | Id::ResetStock | Id::End
             )
         {
             self.reset_open = false;
@@ -1344,7 +1379,7 @@ impl App {
                 } else if self.eligible.is_some() && self.session.is_none() && !self.dry {
                     self.open(Modal::Startup)
                 } else {
-                    self.say("From stock, apply a saved profile, keep it, then end the session.")
+                    self.say("Apply a saved profile from stock, choose Keep, then Reset → Revert to previous settings.")
                 }
             }
             CurveMenu | Shape | Endpoint(_) | MovePlateau | ToolStep(_) | UseCurve

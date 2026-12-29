@@ -1,6 +1,6 @@
 use crate::model::*;
 
-fn fixture() -> Board {
+pub(crate) fn fixture() -> Board {
     let raw = vec![
         (450, 180),
         (700, 480),
@@ -175,6 +175,40 @@ fn ampere_refresh_keeps_the_875_mv_plateau_and_untouched_raw_offsets() {
     for shift in [-45, 30, 60] {
         let fresh = shifted_curve(&b, shift);
         let candidate = b.review_draft(&fresh, &d).unwrap();
+        // Save, quit and reopen on a new frequency reference. The 606 mV
+        // point is unedited. Loading must not silently program an offset there.
+        let mut captured = d.clone();
+        captured.source = Some(std::sync::Arc::new(Capture::from_board(&b)));
+        let file = format!(
+            "ION2 {}\n{}",
+            b.uuid,
+            crate::storage::pack(&captured).unwrap()
+        );
+        let loaded = crate::storage::decode_profile(&file, &fresh).unwrap();
+        assert_eq!(loaded, captured);
+        let refreshed = fresh.review_draft(&fresh, &loaded).unwrap();
+        assert_eq!(refreshed, candidate);
+        assert_eq!(fresh.base[25].0, 606);
+        assert_eq!(fresh.freq(&refreshed, 606), fresh.base[25].1);
+        assert_eq!(fresh.plan(&refreshed).unwrap()[22 + 25 * 9], 127);
+        let guarded =
+            crate::storage::unpack(&crate::storage::pack(&refreshed).unwrap(), &fresh).unwrap();
+        assert_eq!(guarded, refreshed);
+        assert_eq!(
+            fresh.plan(&guarded).unwrap(),
+            fresh.plan(&candidate).unwrap()
+        );
+        let reviewed = crate::app::Reviewed {
+            board: Box::new(fresh.clone()),
+            original: loaded,
+            draft: refreshed,
+        };
+        assert!(reviewed.refreshed(&fresh));
+        assert_eq!(reviewed.increased_offset(&fresh).is_some(), shift < 0);
+        assert_eq!(
+            crate::storage::decode_profile(&file, &fresh).unwrap(),
+            captured
+        );
         let review = crate::app::Reviewed {
             board: Box::new(fresh.clone()),
             original: d.clone(),
@@ -201,18 +235,44 @@ fn ampere_refresh_keeps_the_875_mv_plateau_and_untouched_raw_offsets() {
 }
 
 #[test]
-fn protected_profile_cannot_hide_a_stale_untouched_reference() {
+fn protected_profile_refreshes_only_when_reference_and_live_offsets_match() {
     let b = shifted_curve(&fixture(), 0);
     let mut saved = b.initial.clone();
     saved.source = Some(std::sync::Arc::new(Capture::from_board(&b)));
     saved.v[POWER] = 90;
     let fresh = shifted_curve(&b, 30);
-    assert!(b.review_draft(&fresh, &saved).is_err());
-    assert!(fresh.review_draft(&fresh, &saved).is_err());
-    assert_eq!(
-        b.review_draft(&shifted_curve(&b, 15), &saved).unwrap(),
-        saved
-    );
+    for opening in [&b, &fresh] {
+        let refreshed = opening.review_draft(&fresh, &saved).unwrap();
+        assert_eq!(fresh.plan(&refreshed).unwrap(), b.table);
+        assert_eq!(refreshed.v[POWER], 90);
+        assert_eq!(refreshed.lines[0], fresh.initial.lines[0]);
+    }
+    let mut tampered = saved.clone();
+    std::sync::Arc::make_mut(tampered.source.as_mut().unwrap())
+        .driver
+        .push('x');
+    assert!(fresh.review_draft(&fresh, &tampered).is_err());
+    let mut mismatched = fresh.clone();
+    mismatched.offsets[4] += 1;
+    mismatched.table[22 + 4 * 9] += 1;
+    assert!(fresh.review_draft(&mismatched, &saved).is_err());
+    assert!(mismatched.review_draft(&mismatched, &saved).is_err());
+    let mut stock = fresh.clone();
+    stock.offsets.fill(0);
+    for i in 0..stock.layout.count {
+        stock.table[22 + i * 9] = 0;
+    }
+    stock.stock = Some(Stock {
+        raw: b.base.clone(),
+        handles: b.initial.lines[0].clone(),
+    });
+    let mut reset = b.initial.clone();
+    reset.stock = true;
+    reset.v[POWER] = 90;
+    let candidate = stock.review_draft(&stock, &reset).unwrap();
+    assert_eq!(stock.plan(&candidate).unwrap(), stock.table);
+    assert_eq!(candidate.lines[0], stock.initial.lines[0]);
+    assert_eq!(candidate.v[POWER], 90);
 }
 
 fn low_clock_readback() -> (Board, crate::app::Edit, crate::guard::CurveReport) {

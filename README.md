@@ -19,11 +19,13 @@ Save **Ion.exe** in a writable folder and run it. Ion checks the installed NVIDI
 
 ![Comparing the draft at 895 mV with the dotted green stock curve](docs/editor.png)
 
-**System tray.** Enable **Start in system tray** to launch with just the rocket icon, including at Windows sign-in. X and Alt+F4 hide Ion while monitoring and confirmed tuning sessions continue. Click the rocket in the Windows notification area or launch Ion again to restore the window. To quit and end a session, right-click the rocket and choose **Exit Ion**, or use **Settings → Exit Ion**. The minimize button keeps Ion on the taskbar.
+**System tray.** Enable **Start in system tray** to launch with just the rocket icon, including at Windows sign-in. X and Alt+F4 hide Ion while monitoring and applied settings stay active. Click the rocket in the Windows notification area or launch Ion again to restore the window. To quit and revert your changes, right-click the rocket and choose **Exit Ion**, or use **Settings → Exit Ion**. The minimize button keeps Ion on the taskbar.
 
 ## Why it works this way
 
-Ion opens in monitoring mode. Curve edits stay in a draft so you can compare settings before touching hardware. The editor keeps the driver’s detailed steps between sparse handles. A separate guard checks the proposed changes and starts a 15-second confirmation window. It attempts to restore the opening state on timeout, exit, lost sensor data or a temperature cutoff. Sign-in tuning is off by default. For a manual trial, choose **Apply → Approve & test** and accept the Windows permission prompt if shown. Only the guard requests administrator access. Choose **Keep** within 15 seconds to continue the session. Sign-in never prompts and can fail if the driver requires elevation.
+Ion opens in monitoring mode. Curve edits stay in a draft, preserving the driver’s detailed steps between handles. Choose **Apply**. Ion checks the current settings and asks for review if refreshing the curve would increase a positive offset or you requested a voltage boost. Only the tuning guard requests administrator access. If Windows asks for permission, approve the change to continue.
+
+Choose **Keep** within 15 seconds. **Applied** means the settings stay active while Ion runs. Ion checks the clocks you changed through confirmation. After that it monitors the programmed settings and cooling, allowing reported MHz to vary. To undo applied changes, choose **Reset → Revert to previous settings**. Ion also attempts to revert on timeout, exit, changed controls, lost sensor data or a temperature cutoff. Sign-in tuning is off by default. It never prompts and can fail if the driver requires administrator access.
 
 **Curve tools** includes **Smooth between**. Select a node, choose the tool and click another node, or simply Shift-click the second node. Ion smooths the draft between the two fixed endpoints at the current zoom. Ctrl+Z undoes the edit. **Move plateau** previews a new starting voltage for the flat section at the same frequency. **Flatten right** holds the selected frequency at higher voltages. Applying to the GPU remains separate.
 
@@ -42,7 +44,7 @@ The native Rust and GPUI interface samples sensors once a second, animates betwe
 
 1. Open Ion with the tune active. In **Tuning**, unlock profiles, select an empty slot and choose **Capture**. Keep your original profile as a backup. Ion saves the detected driver points and their exact offsets alongside the handles. Older profiles containing only handles need a fresh capture for exact replay.
 2. When ready for a live trial, disable the other tuner’s automatic profile, return to stock, close the tuner and reopen Ion. Select the captured slot and review **Apply**. Use **Keep** only if the system is behaving normally. Check stability under your own workloads before relying on the tune.
-3. Choose **End session**. After Ion verifies the restore, **Settings → Start with Windows** and **Sign-in tuning → Enable** let you approve that exact saved profile. Approval is optional. Sign-in tuning skips the Keep prompt and waits ten seconds before applying. A different GPU, driver, plan, competing tuner or interrupted session blocks automatic application. Turn off sign-in tuning to edit the approved slot.
+3. Choose **Reset → Revert to previous settings**. After Ion verifies the restore, **Settings → Start with Windows** and **Sign-in tuning → Enable** let you approve that exact saved profile. Approval is optional. Sign-in tuning skips the Keep prompt and waits ten seconds before applying. A different GPU, driver, plan, competing tuner or interrupted restore blocks automatic application. Turn off sign-in tuning to edit the approved slot.
 
 Captures use Windows data protection and require the same Windows account, GPU and driver. **Voltage boost** is a separate driver percentage. It does not set a fixed voltage. The curve controls frequency targets at each voltage step.
 

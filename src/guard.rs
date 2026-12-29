@@ -332,7 +332,9 @@ impl Lease {
         // A rejected write may leave the original state intact. Check the
         // driver before repeating a setter that may have been denied.
         if (self.table || self.clocks.contains(&true) || self.volts || self.power || self.fan)
-            && self.verify(&self.b.initial, &self.b.table, true).is_ok()
+            && self
+                .verify_state(&self.b.initial, &self.b.table, Phase::Restore, None)
+                .is_ok()
         {
             self.table = false;
             self.clocks = [false; 2];
@@ -430,6 +432,7 @@ impl CurveReport {
 fn verify_bins(
     before: &[(i32, i32)],
     expected: &[(i32, i32)],
+    check_clock: impl Fn(usize) -> bool,
     mut read: impl FnMut() -> Fallible<Vec<(i32, i32)>>,
     mut settle: impl FnMut() -> Fallible<()>,
     allow_settle: bool,
@@ -447,6 +450,9 @@ fn verify_bins(
         {
             if x != mv || x != prior_x {
                 return Err("The driver changed the voltage grid.".into());
+            }
+            if !check_clock(i) {
+                continue;
             }
             let diff = y.abs_diff(goal);
             if diff > CURVE_TOLERANCE_MHZ as u32 {
@@ -475,21 +481,108 @@ fn verify_bins(
     }
     unreachable!()
 }
-impl Lease {
-    // Verify the actual V/F bins as well as the requested offset words. A
-    // matching API return code alone does not establish that the curve took.
-    fn verify(&self, d: &Draft, t: &[i32; 2312], restoring: bool) -> Fallible<()> {
-        self.verify_state(d, t, restoring, None)
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Before,
+    Trial,
+    Kept,
+    Restore,
+}
+
+impl Phase {
+    fn monitoring(kept: bool) -> Self {
+        if kept { Self::Kept } else { Self::Trial }
     }
+}
+
+fn check_table(
+    b: &Board,
+    table: &[i32; 2312],
+    snapshot: &crate::curve_layout::Snapshot,
+) -> Fallible<()> {
+    if snapshot.layout != b.layout || snapshot.table.as_ref() != table {
+        return Err("Driver curve layout or offsets changed".into());
+    }
+    if !snapshot
+        .base
+        .iter()
+        .map(|p| p.0)
+        .eq(b.base.iter().map(|p| p.0))
+    {
+        return Err("The driver changed the voltage grid.".into());
+    }
+    Ok(())
+}
+// The programmed offsets are the settings. Driver-reported frequencies
+// also describe the current operating conditions. Check edited clocks
+// through Keep, then monitor the settings without demanding frozen clocks.
+fn verify_curve(
+    b: &Board,
+    d: &Draft,
+    table: &[i32; 2312],
+    phase: Phase,
+    mut report: Option<&mut CurveReport>,
+    mut read: impl FnMut() -> Fallible<crate::curve_layout::Snapshot>,
+    settle: impl FnMut() -> Fallible<()>,
+) -> Fallible<bool> {
+    let mut read_checked = || -> Fallible<Vec<(i32, i32)>> {
+        let snapshot = read()?;
+        check_table(b, table, &snapshot)?;
+        Ok(snapshot.base)
+    };
+    if matches!(phase, Phase::Kept | Phase::Restore) {
+        let actual = read_checked()?;
+        return Ok(phase == Phase::Restore
+            && actual
+                .iter()
+                .zip(&b.base)
+                .any(|(a, b)| a.1.abs_diff(b.1) > CURVE_TOLERANCE_MHZ as u32));
+    }
+    let expected: Vec<_> = b
+        .base
+        .iter()
+        .map(|&(x, y)| {
+            (
+                x,
+                if phase == Phase::Trial {
+                    b.freq(d, x)
+                } else {
+                    y
+                },
+            )
+        })
+        .collect();
+    let initial_write = report.is_some() && table != b.table.as_ref();
+    verify_bins(
+        &b.base,
+        &expected,
+        |i| {
+            let word = crate::curve_layout::delta(i);
+            phase == Phase::Before || b.table[word] != table[word] || b.base[i].1 != expected[i].1
+        },
+        || {
+            let actual = read_checked()?;
+            if let Some(report) = &mut report {
+                report.record(&b.base, &expected, &actual);
+            }
+            Ok(actual)
+        },
+        settle,
+        initial_write,
+    )?;
+    Ok(false)
+}
+impl Lease {
+    // True indicates verified restoration with changed clock readings.
     fn verify_state(
         &self,
         d: &Draft,
         t: &[i32; 2312],
-        restoring: bool,
-        mut report: Option<&mut CurveReport>,
-    ) -> Fallible<()> {
+        phase: Phase,
+        report: Option<&mut CurveReport>,
+    ) -> Fallible<bool> {
         if self.sim {
-            return Ok(());
+            return Ok(false);
         }
         let caps = self.b.caps;
         if !caps.curve {
@@ -515,26 +608,15 @@ impl Lease {
             }
         }
         if caps.curve {
-            let expected: Vec<_> = self
-                .b
-                .base
-                .iter()
-                .map(|&(x, y)| (x, if restoring { y } else { self.b.freq(d, x) }))
-                .collect();
-            let initial_write = report.is_some() && self.table;
-            verify_bins(
-                &self.b.base,
-                &expected,
+            return verify_curve(
+                &self.b,
+                d,
+                t,
+                phase,
+                report,
                 || {
-                    let snapshot = crate::curve_layout::Snapshot::read(&self.c, self.b.layout.arch)
-                        .map_err(String::from)?;
-                    if snapshot.layout != self.b.layout || snapshot.table.as_ref() != t {
-                        return Err("Driver curve layout or offsets changed".into());
-                    }
-                    if let Some(report) = &mut report {
-                        report.record(&self.b.base, &expected, &snapshot.base);
-                    }
-                    Ok(snapshot.base)
+                    crate::curve_layout::Snapshot::read(&self.c, self.b.layout.arch)
+                        .map_err(String::from)
                 },
                 || {
                     thread::sleep(Duration::from_millis(50));
@@ -546,10 +628,9 @@ impl Lease {
                     }
                     Ok(())
                 },
-                initial_write,
-            )?;
+            );
         }
-        Ok(())
+        Ok(false)
     }
 }
 fn monitor(
@@ -571,10 +652,10 @@ fn monitor(
     if !l.sim && l.b.caps.voltage_sensor && initial.val[2].is_none() {
         return Err("Voltage sensor unavailable".into());
     }
-    l.verify(&l.b.initial, &l.b.table, true)
+    l.verify_state(&l.b.initial, &l.b.table, Phase::Before, None)
         .map_err(|e| format!("Before applying · {e}"))?;
     l.apply(d, t, temp).map_err(|e| format!("Applying · {e}"))?;
-    l.verify_state(d, t, false, Some(report))
+    l.verify_state(d, t, Phase::Trial, Some(report))
         .map_err(|e| format!("Verifying · {e}"))?;
     let start = Instant::now();
     let mut pulse = start;
@@ -596,7 +677,8 @@ fn monitor(
             return Err("Voltage sensor lost".into());
         }
         if watch.check(start.elapsed(), pulse.elapsed(), &event, temp, limit)? {
-            l.verify(d, t, false)?;
+            l.verify_state(d, t, Phase::Trial, None)
+                .map_err(|e| format!("Confirming · {e}"))?;
             l.kept = true;
             writeln!(out, "kept").map_err(|_| "Editor closed")?
         }
@@ -612,7 +694,8 @@ fn monitor(
                 if conflict() {
                     return Err("Another tuner opened".into());
                 }
-                l.verify(d, t, false)?;
+                l.verify_state(d, t, Phase::monitoring(l.kept), None)
+                    .map_err(|e| format!("Monitoring · {e}"))?;
             }
         }
     }
@@ -696,14 +779,21 @@ fn run(
     // Only a real write followed by confirmed recovery can qualify for sign-in.
     let touched =
         lease.table || lease.clocks.contains(&true) || lease.volts || lease.power || lease.fan;
+    let mut last_error = String::new();
     for _ in 0..3 {
-        if lease.restore()
-            && (!touched || lease.verify(&lease.b.initial, &lease.b.table, true).is_ok())
+        let written = lease.restore();
+        let result = if touched {
+            lease.verify_state(&lease.b.initial, &lease.b.table, Phase::Restore, None)
+        } else {
+            Ok(false)
+        };
+        if let Ok(drift) = &result
+            && written
         {
             if !sim && lease.kept && reason == "Session ended" {
                 if automatic {
                     crate::startup::complete()?
-                } else if touched && lease.b.clean_start() {
+                } else if !*drift && touched && lease.b.clean_start() {
                     // Report the exact guarded plan, independent of editor state.
                     let id = crate::startup::fingerprint(&lease.b, &draft)?;
                     let _ = writeln!(
@@ -728,21 +818,110 @@ fn run(
                     "Simulation finished"
                 } else if !touched {
                     "No settings written"
+                } else if *drift {
+                    "Original controls verified. Live clock readings changed."
                 } else {
                     "Original settings retained or restored"
                 }
             );
             return Ok(());
         }
+        last_error = result
+            .err()
+            .unwrap_or_else(|| "Driver rejected a restore command".into());
         thread::sleep(Duration::from_millis(400))
     }
     Err(format!(
-        "Restore unverified. Check fans and GPU settings immediately. Original error: {reason}"
+        "Restore unverified. {last_error}. Check fans and GPU settings immediately. Original error: {reason}"
     ))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve_layout::{Snapshot, Table, delta};
+
+    fn snapshot(b: &Board, d: &Draft) -> Snapshot {
+        let table = b.plan(d).unwrap();
+        Snapshot {
+            layout: b.layout,
+            base: b.base.iter().map(|&(x, _)| (x, b.freq(d, x))).collect(),
+            offsets: (0..b.base.len()).map(|i| table[delta(i)]).collect(),
+            table,
+        }
+    }
+    fn check_readback(b: &Board, d: &Draft, phase: Phase, sample: Snapshot) -> Fallible<bool> {
+        let table: Box<Table> = b.plan(d)?;
+        let mut sample = Some(sample);
+        verify_curve(
+            b,
+            d,
+            &table,
+            phase,
+            None,
+            || Ok(sample.take().unwrap()),
+            || panic!("unexpected retry"),
+        )
+    }
+    #[test]
+    fn game_load_can_change_reported_clocks_without_changing_programmed_settings() {
+        let mut b = crate::checks::fixture();
+        b.base[1] = (631, 1095);
+        b.initial.lines[0].points[1] = b.base[1];
+        let mut d = b.initial.clone();
+        d.lines[0].points[2].1 += 30;
+        let mut initial = snapshot(&b, &b.initial);
+        initial.base[1].1 = 1140;
+        assert!(check_readback(&b, &b.initial, Phase::Before, initial).is_err());
+        let mut trial = snapshot(&b, &d);
+        assert_eq!(trial.table[delta(1)], b.table[delta(1)]);
+        assert_ne!(trial.table[delta(2)], b.table[delta(2)]);
+        trial.base[1].1 = 1140;
+        assert!(!check_readback(&b, &d, Phase::monitoring(false), trial).unwrap());
+        let mut mismatch = snapshot(&b, &d);
+        mismatch.base[1].1 = 1140;
+        mismatch.base[2].1 += 16;
+        let error = check_readback(&b, &d, Phase::Trial, mismatch).unwrap_err();
+        assert!(error.contains("870 mV"));
+        let mut kept = snapshot(&b, &d);
+        for p in &mut kept.base {
+            p.1 += 45;
+        }
+        assert!(!check_readback(&b, &d, Phase::monitoring(true), kept).unwrap());
+        let mut restored = snapshot(&b, &b.initial);
+        restored.base[1].1 = 1140;
+        assert!(check_readback(&b, &b.initial, Phase::Restore, restored).unwrap());
+        assert!(!check_readback(&b, &b.initial, Phase::Restore, snapshot(&b, &b.initial)).unwrap());
+    }
+
+    #[test]
+    fn drift_never_hides_changed_controls_or_voltage_grid() {
+        let b = crate::checks::fixture();
+        let mut edit = b.initial.clone();
+        edit.lines[0].points[2].1 += 30;
+        for phase in [Phase::Before, Phase::Trial, Phase::Kept, Phase::Restore] {
+            let d = if matches!(phase, Phase::Before | Phase::Restore) {
+                &b.initial
+            } else {
+                &edit
+            };
+            for corrupt in [
+                (|s: &mut Snapshot| s.table[delta(2)] += 1) as fn(&mut Snapshot),
+                |s| s.table[2311] ^= 1,
+                |s| s.table[delta(130)] += 1000,
+                |s| s.layout.mask[0] ^= 1,
+                |s| s.base[0].0 += 1,
+                |s| {
+                    s.base.pop();
+                },
+            ] {
+                let mut sample = snapshot(&b, d);
+                sample.base[1].1 += 45;
+                corrupt(&mut sample);
+                assert!(check_readback(&b, d, phase, sample).is_err());
+            }
+        }
+    }
+
     #[test]
     fn repeated_lower_clocks_never_count_as_a_verified_write() {
         for (before, requested, actual) in [
@@ -762,6 +941,7 @@ mod tests {
             let failure = verify_bins(
                 &before,
                 &requested,
+                |_| true,
                 || {
                     report.record(&before, &requested, &actual);
                     Ok(actual.clone())
@@ -784,6 +964,7 @@ mod tests {
             verify_bins(
                 &before,
                 &requested,
+                |_| true,
                 || Ok(samples.next().unwrap()),
                 || Ok(()),
                 true,
@@ -793,6 +974,7 @@ mod tests {
                 verify_bins(
                     &before,
                     &requested,
+                    |_| true,
                     || Ok(actual.clone()),
                     || panic!("active trial"),
                     false
@@ -811,6 +993,7 @@ mod tests {
         verify_bins(
             &before,
             &expected,
+            |_| true,
             || Ok(samples.next().unwrap().to_vec()),
             || {
                 waits += 1;
@@ -823,6 +1006,7 @@ mod tests {
         let error = verify_bins(
             &before,
             &expected,
+            |_| true,
             || Ok(before.to_vec()),
             || panic!("No grace period in an active trial"),
             false,
@@ -834,6 +1018,7 @@ mod tests {
             verify_bins(
                 &before,
                 &expected,
+                |_| true,
                 || Ok(before.to_vec()),
                 || {
                     waits += 1;
@@ -858,6 +1043,7 @@ mod tests {
                 verify_bins(
                     &before,
                     &expected,
+                    |_| true,
                     || Ok(v.clone()),
                     || panic!("Unexpected retry"),
                     true
@@ -868,6 +1054,7 @@ mod tests {
         let message = verify_bins(
             &before,
             &expected,
+            |_| true,
             || Ok(before.to_vec()),
             || Err("Sensor lost".into()),
             true,

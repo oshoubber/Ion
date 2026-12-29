@@ -640,7 +640,7 @@ impl App {
                 0,
             );
             for (i, t) in [
-                "Ion ends the tuning session",
+                "Ion tries to revert your changes",
                 "when the GPU reaches this limit.",
             ]
             .iter()
@@ -992,7 +992,7 @@ impl App {
         let status = if self.restore_uncertain() {
             "Check GPU"
         } else if live {
-            "Session active"
+            "Applied"
         } else if self.dirty() {
             "Draft changes"
         } else if self.blocked && !self.dry {
@@ -1025,25 +1025,25 @@ impl App {
             "Reset  ▾",
             "",
             if self.reset_open { SELECT } else { PILL },
-            !live,
-            "Reset draft…",
+            !live || self.session.as_ref().is_some_and(|s| s.kept),
+            if live {
+                "Revert to previous settings"
+            } else {
+                "Reset draft…"
+            },
         );
         self.btn(
             p,
             r(right - 143., y - 21., 143., 42.),
-            if live { Id::End } else { Id::Apply },
-            if live {
-                "End session"
-            } else if self.restore_uncertain() {
+            Id::Apply,
+            if self.restore_uncertain() {
                 "Details"
-            } else if self.dry {
+            } else if self.dry && !live {
                 "Rehearse"
             } else {
                 "Apply"
             },
-            if live {
-                "undo"
-            } else if self.restore_uncertain() {
+            if self.restore_uncertain() {
                 ""
             } else {
                 "check"
@@ -1053,16 +1053,32 @@ impl App {
             } else {
                 PRIMARY
             },
-            live || self.dirty() || self.restore_uncertain(),
+            !live && (self.dirty() || self.restore_uncertain()),
             if live {
-                "Restore pre-session settings"
+                "Applied. Use Reset to revert to previous settings."
             } else if self.restore_uncertain() {
                 "Check the last recovery result before tuning again"
             } else {
-                "Review changes and start a 15-second trial"
+                "Apply changes and choose Keep within 15 seconds"
             },
         );
-        if self.reset_open && !live {
+        if self.reset_open && live {
+            self.hits.retain(|h| h.id == Id::ResetMenu);
+            let menu = r(right - 323., y - 85., 238., 54.);
+            p.fill(menu.inset(-4.), 22., 0x060711, 0.46);
+            p.fill(menu, 18., 0x1b1d29, 1.);
+            p.edge(menu, 18., 0x424654, 1.);
+            self.btn(
+                p,
+                menu.inset(8.),
+                Id::End,
+                "Revert to previous settings",
+                "",
+                QUIET,
+                self.session.as_ref().is_some_and(|s| s.kept),
+                "Restore the settings from before Apply and keep your draft",
+            );
+        } else if self.reset_open {
             self.hits.retain(|h| h.id == Id::ResetMenu);
             let menu = r(right - 305., y - 167., 202., 136.);
             p.fill(menu.inset(-4.), 22., 0x060711, 0.46);
@@ -2233,7 +2249,7 @@ impl App {
             "",
             PILL,
             !update.phase.busy(),
-            "Quit Ion and end any active tuning session",
+            "Quit Ion and revert applied GPU changes",
         );
         let mut line = String::new();
         let mut y = 627.;
@@ -2263,12 +2279,12 @@ impl App {
         for (i, (title, a, z)) in [
             (
                 "Apply for 15 seconds",
-                "Keep confirms the trial for this session. Timeout,",
-                "exit or lost sensor data triggers a restore attempt.",
+                "Choose Keep within 15 seconds. Ion tries to revert",
+                "on timeout, exit or loss of sensor data.",
             ),
             (
                 "Temperature cutoff",
-                "Ion ends the session at the chosen temperature.",
+                "Ion tries to revert at the chosen temperature.",
                 "This is a software limit while Ion is running.",
             ),
             (
@@ -2354,7 +2370,7 @@ impl App {
         } else {
             (
                 "From stock, apply a saved profile and choose Keep.",
-                "End the session to verify recovery and unlock sign-in.",
+                "Then choose Reset → Revert to previous settings.",
             )
         };
         p.text(r(x, y + 54., w - 46., 22.), a, 13., false, DIM, 0);
@@ -2362,14 +2378,16 @@ impl App {
     }
     fn dialog(&mut self, p: &Paint, m: Modal) {
         let t = eased(self.panel_alpha);
+        let checking = m == Modal::Review && self.reviewed.is_none();
+        // The read-only check and guard launch use one continuous countdown panel.
+        let m = if checking { Modal::Trial } else { m };
         let trial = m == Modal::Trial;
         let review = matches!(m, Modal::Review | Modal::Startup | Modal::TrialError);
-        let checking = m == Modal::Review && self.reviewed.is_none();
         let refreshed = m == Modal::Review
             && self
                 .reviewed
                 .as_ref()
-                .is_some_and(|r| self.b().base != r.board.base);
+                .is_some_and(|r| r.refreshed(self.b()));
         let can_preview = m == Modal::TrialError && self.recovery_preview.is_some();
         let increase = self
             .reviewed
@@ -2394,7 +2412,7 @@ impl App {
             Modal::Replace => "Replace this draft?".into(),
             Modal::Overwrite => format!("Overwrite profile {}?", self.slot + 1),
             Modal::TrialError if self.restore_uncertain() => "Check your GPU settings".into(),
-            Modal::TrialError => "Trial stopped".into(),
+            Modal::TrialError => "Couldn’t apply settings".into(),
             Modal::Review => {
                 if increase.is_some() {
                     "Review a higher clock offset".into()
@@ -2403,10 +2421,10 @@ impl App {
                 } else if refreshed {
                     "Review refreshed GPU settings".into()
                 } else {
-                    "Test these GPU settings?".into()
+                    "Apply these GPU settings?".into()
                 }
             }
-            Modal::Trial => secs.map_or("Starting the guard…".into(), |v| {
+            Modal::Trial => secs.map_or("Preparing changes…".into(), |v| {
                 format!("Keep changes?   {v} s")
             }),
         };
@@ -2460,7 +2478,7 @@ impl App {
                 "Turn off startup tuning in other apps first.".into(),
                 String::new(),
                 "A confirmed trial cannot guarantee stability.".into(),
-                "An interrupted session blocks the next automatic trial.".into(),
+                "An interruption pauses automatic tuning at sign-in.".into(),
                 "Turn this off in Settings to return to monitoring only.".into(),
             ],
             Modal::Review => {
@@ -2510,7 +2528,7 @@ impl App {
                     if checking {
                         "Reading current GPU settings…".into()
                     } else if !self.dry && crate::elevation::needed() {
-                        "Windows will ask for permission for this trial.".into()
+                        "Windows will ask for permission to apply these settings.".into()
                     } else {
                         String::new()
                     },
@@ -2553,8 +2571,8 @@ impl App {
                 } else {
                     "Revert now if you notice artifacts or instability.".into()
                 },
-                "Keeping applies only while Ion is running.".into(),
-                "Exit Ion ends the session. Hiding keeps it active.".into(),
+                "Choose Keep to use these settings while Ion runs.".into(),
+                "Hiding Ion keeps them active. Exit Ion reverts them.".into(),
             ],
             Modal::Quit => vec![
                 "Your unsaved changes will be lost.".into(),
@@ -2627,11 +2645,10 @@ impl App {
         }
         let ok = match m {
             Modal::TrialError => "Back to draft",
-            Modal::Review if checking => "Checking…",
             Modal::Review if increase.is_some() => "Review in editor",
             Modal::Startup => "Enable at sign-in",
-            Modal::Review if !self.dry && crate::elevation::needed() => "Approve & test",
-            Modal::Review => "Start trial",
+            Modal::Review if self.dry => "Rehearse",
+            Modal::Review => "Apply",
             Modal::Trial => "Keep",
             Modal::Overwrite => "Overwrite",
             Modal::Replace => "Load draft",
@@ -2705,7 +2722,7 @@ impl App {
         let state = if self.dry {
             "Rehearsal"
         } else if self.session.is_some() {
-            "Session active"
+            "Applied"
         } else if live {
             "Live"
         } else {

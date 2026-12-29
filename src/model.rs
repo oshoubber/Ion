@@ -618,29 +618,63 @@ impl Board {
         }
 
         let requested = self.plan(d)?;
-        let refresh = self.base != fresh.base && !d.stock && d.source.is_none();
+        // Loaded profiles retain their own reference even when the editor's
+        // opening readings and the current GPU match. Compare against that
+        // reference too. Never treat a saved hardware offset as mere drift.
+        let saved = if let Some(c) = &d.source {
+            let mut capture = (**c).clone();
+            capture.prepare(fresh)?;
+            Some(capture)
+        } else if d.stock {
+            let stock = self.stock.as_ref().ok_or("Missing stock reference")?;
+            Some(Capture {
+                uuid: self.uuid.clone(),
+                driver: self.driver.clone(),
+                raw: stock.raw.clone(),
+                handles: stock.handles.clone(),
+                offsets: vec![0; self.base.len()],
+                core: 0,
+            })
+        } else {
+            None
+        };
+        let refresh = saved.as_ref().map_or(self.base != fresh.base, |c| {
+            c.raw != fresh.base && c.core == fresh.initial.v[CORE] && c.offsets == fresh.offsets
+        });
         let candidate = if refresh {
-            self.refresh_manual(fresh, d)?
+            if let Some(c) = saved {
+                let mut prior = self.clone();
+                prior.base = c.raw;
+                prior.initial.lines[0] = c.handles;
+                let mut plain = d.clone();
+                plain.source = None;
+                plain.stock = false;
+                if prior.plan(&plain)? != requested {
+                    return Err("Saved curve does not match its reference.".into());
+                }
+                prior.refresh_manual(fresh, &plain)?
+            } else {
+                self.refresh_manual(fresh, d)?
+            }
         } else {
             d.clone()
         };
-        // Recreate the guard's view. Stock and protected captures retain their
-        // exact table and frequencies. A refreshed manual plan is calculated
-        // once for review, never recalculated after approval.
+        // Recreate the guard's view. A refreshed plan is calculated once for
+        // manual review, never recalculated after approval or at sign-in.
         let (reference, expected) = if refresh {
             (fresh, fresh.plan(&candidate)?)
         } else {
             (self, requested)
         };
         let reviewed = crate::storage::unpack(&crate::storage::pack(&candidate)?, fresh)?;
-        if (d.stock || d.source.is_some())
+        if (reviewed.stock || reviewed.source.is_some())
             && let Some((_, &(mv, _))) = fresh.base.iter().enumerate().find(|&(i, &(x, y))| {
                 expected[delta(i)] == fresh.table[delta(i)]
                     && fresh.freq(&reviewed, x).abs_diff(y) > CURVE_TOLERANCE_MHZ as u32
             })
         {
             return Err(format!(
-                "Saved reference differs at {mv} mV. Review a fresh draft before applying."
+                "Profile uses different GPU offsets at {mv} mV. Reset to Opening settings and edit the current curve."
             ));
         }
         if reviewed.serialize() != candidate.serialize()
