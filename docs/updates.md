@@ -8,6 +8,6 @@ Ion verifies the manifest with the embedded Ed25519 public key, checks the versi
 
 ## Publishing
 
-Push a higher stable package version on main with Cargo.lock updated. The [workflow](../.github/workflows/release.yml) tests and builds on Windows. A separate job signs the manifest and publishes the executable, checksum, manifest, signature and a portable ZIP with the same executable. Release notes can go in `docs/releases/vX.Y.Z.md`.
+Push a higher stable package version on main with Cargo.lock updated. The [workflow](../.github/workflows/release.yml) tests and builds on Windows. A separate job signs the manifest and publishes the executable, checksum, manifest and signature. Release notes can go in `docs/releases/vX.Y.Z.md`.
 
 The signing secret stays in GitHub Actions as `ION_UPDATE_KEY`. Only the matching public key belongs in the repository. The setup script is for initial provisioning only. Never replace a deployed key without a migration plan. Manifest signing is separate from Windows Authenticode.
